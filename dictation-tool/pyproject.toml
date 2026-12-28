@@ -1,0 +1,10 @@
+{
+  "name": "persian-dictation",
+  "version": "1.0.0",
+  "description": "Persian voice-to-text typing layer using iotype.com as recognition engine",
+  "main": "main.py",
+  "scripts": {
+    "build": "pyinstaller --onefile --windowed --name \"PersianDictation\" --add-data \"config.json;.\" --add-data \"icon.png;.\" main.py"
+  },
+  "author": "Hossein"
+}
