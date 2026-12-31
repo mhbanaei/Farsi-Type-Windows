@@ -1,10 +1,12 @@
-{
-  "name": "persian-dictation",
-  "version": "1.0.0",
-  "description": "Persian voice-to-text typing layer using Google Docs voice typing as the engine",
-  "main": "main.py",
-  "scripts": {
-    "build": "pyinstaller --onefile --windowed --name \"PersianDictation\" --collect-all playwright --collect-all pystray main.py"
-  },
-  "author": "Hossein"
-}
+[project]
+name = "persian-dictation"
+version = "2.0.0"
+description = "Offline Persian voice typing for Windows using faster-whisper"
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.2",
+    "sounddevice>=0.5",
+    "numpy>=2.0",
+    "Pillow>=10.0",
+    "pystray>=0.19",
+]

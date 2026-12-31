@@ -1,93 +1,100 @@
-# Persian Voice-to-Text Typing Layer
+# Persian Dictation
 
-A minimal Windows desktop tool for Persian dictation. A global hotkey toggles
-voice typing on/off system-wide. Two recognition engines are available, both
-free:
+Persian (Farsi) voice typing for Windows. Click the blue mic (or press
+`Ctrl+Alt+D`), speak, and when you pause the complete sentence is added to
+the app's dark chat box. You can then edit the text in the box like a normal
+text field (type, delete, select, copy, paste).
 
-- **No-login (default)** — Chrome's built-in Web Speech API (`fa-IR`). Works
-  out of the box with **no account and no sign-in**. Best for quick use.
-- **Google Docs sign-in (fallback)** — Google Docs voice typing in a
-  background Chrome window, using the same Google recognizer but with higher
-  quality and continuous mode. Requires signing in to a Google account in the
-  background window.
+There are no speed/quality modes to choose. One speech path is used:
 
-Recognized Persian text is injected at the cursor of whatever app you focus
-(`SendInput`, UNICODE keystrokes). No admin rights, no API keys.
+- **Google Web Speech (online)** - the same free engine behind Chrome / Google
+  Docs voice typing. No account or API key is needed, but it needs internet.
+- **Offline Whisper (automatic fallback)** - if Google fails (no internet or
+  timeout), the app switches to local **faster-whisper** for that listening
+  session and shows "Google unavailable - using offline Whisper". It uses an
+  NVIDIA GPU when CUDA is available, otherwise CPU (int8).
 
 ## How it works
 
-1. A global hotkey (chosen at first run, remembered afterward) toggles dictation.
-2. A background, minimized Chrome runs the selected engine:
-   - *No-login*: an in-app page uses `SpeechRecognition` (`lang=fa-IR`,
-     final transcripts only), auto-restarting across silent gaps.
-   - *Google Docs*: a document with "Voice typing" enabled and the mic granted.
-3. As you speak, Google writes the recognized Persian text.
-4. The tool polls for new text, types it into the focused app, then clears it.
+1. While listening is on, the microphone is captured at 16 kHz mono.
+2. A simple energy VAD groups speech into phrases (ends after ~0.8 s of
+   silence, max 20 s). Clicking the mic to stop also finishes the current
+   phrase.
+3. Each finished phrase is transcribed as one complete text.
+4. The text is appended to the editable chat box (logical Persian text, so
+   copying and editing stay natural).
 
-## Setup
+## GUI
+
+A compact dark floating window (drag it by the top bar):
+
+- status + shortcut at top-left, drag handle, **X** hides the window to the
+  system tray
+- editable chat box (placeholder "Tap the mic and speak...")
+- **gear** (Settings): shortcut (**Record** captures the keys you press),
+  microphone, Clear text, Done
+- blue **mic** button toggles listening; a blue ring pulses with your voice
+- **?** opens quick help
+
+Tray icon: left click / double click opens the window; right click opens a
+menu with **Open Persian Dictation** and **Exit**.
+
+## Install (from source)
+
+Requires Windows 10/11 and Python 3.11 x64.
 
 ```bash
 cd dictation-tool
-
-# Install Python dependencies
 pip install -r requirements.txt
+python main.py
 ```
 
-The tool finds your system Chrome automatically. If it cannot, set
-`chrome_path` in the config file.
+No-login start: just allow the microphone the first time.
 
-- **No-login mode** needs nothing else — just allow microphone access when
-  Windows asks.
-- **Google Docs mode** needs a one-time Google sign-in: start the app, then
-  right-click the tray icon > **Sign in to Google** and sign in in the
-  window that appears. The profile is remembered.
+### Optional: NVIDIA GPU speed-up for the offline fallback
+
+```bash
+pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12
+```
+
+The app adds those DLL folders to the search path on start. If CUDA fails at
+warm-up, it uses CPU automatically.
+
+The offline model is downloaded on first use into
+`%LOCALAPPDATA%\PersianDictation\models` (Turbo is about 1.6 GB). Google
+recognition does not need a model.
 
 ### Config
 
-Stored at `%APPDATA%\PersianDictation\config.json`:
+`%LOCALAPPDATA%\PersianDictation\config.json`:
 
 | key | meaning | default |
 |-----|---------|---------|
-| `hotkey` | key combination that toggles dictation | chosen at first run |
-| `engine` | recognition engine | `webspeech` (or `gdocs`) |
-| `language` | recognition language | `fa` |
-| `chrome_path` | path to chrome.exe (auto-detected if empty) | auto |
-| `profile_dir` | Chrome profile for the engine | `%APPDATA%\PersianDictation\chrome_profile` |
+| `hotkey` | global toggle shortcut | `ctrl+alt+d` |
+| `language` | language code | `fa` |
+| `mic` | microphone device index (empty = system default) | empty |
+| `device` | `auto`, `cuda`, or `cpu` | `auto` |
+| `pos` | last window position `[x, y]` | last used |
 
-## Usage
-
-- **First run**: a dialog asks which key combination to use (e.g. `win+n`,
-  `ctrl+alt+t`, `f9`). It is saved and remembered.
-- **Toggle**: press the hotkey, or right-click the tray icon > Start/Stop.
-- **Switch engine**: right-click the tray icon > "Engine: No-login (Chrome)"
-  or "Engine: Google Docs (sign-in)".
-- **Sign in** (Google Docs engine only): right-click the tray icon >
-  "Sign in to Google".
-- **Change hotkey**: double-click the tray icon, or right-click > Change Hotkey.
-- **Quit**: right-click the tray icon > Exit.
-
-The tray icon is green while listening and gray when idle.
-
-> **Quality note:** the no-login engine transcribes in final-chunk segments
-> and is slightly less accurate than Google Docs continuous mode. If you need
-> the highest quality, use the Google Docs engine and sign in once.
+Log file: `%LOCALAPPDATA%\PersianDictation\persian_dictation.log`.
 
 ## Build the .exe (PyInstaller)
 
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --windowed --name "PersianDictation" \
-  --collect-all playwright --collect-all pystray main.py
+pyinstaller --noconfirm --clean --distpath dist --workpath build PersianDictation.spec
 ```
 
-The executable is written to `dist\`. It bundles everything; just double-click
-to run. Note the background Chrome must be able to sign in to Google for the
-first run, and a microphone must be available.
+The result is one app folder: `dist\PersianDictation\PersianDictation.exe`
+(plus its `_internal` folder). Start it from there; the folder can be moved
+as a whole. If `%LOCALAPPDATA%` is not writable, settings and log go to a
+`PersianDictationData` folder next to the exe.
 
 ## Notes
 
-- Windows 11 compatible; runs without admin rights.
-- Google Docs voice typing requires the system language to support Persian;
-  set the "listening" language to Persian in Google Docs settings if it is not
-  auto-detected.
-- The recognized text is typed into the focused window via simulated keystrokes.
+- Single instance: launching again shows the window of the running copy.
+- The shortcut is saved and reused; if it is taken by another app, Settings
+  shows "This key is used by another app" and you can record a new one.
+- Microphone permission is requested by Windows on first capture.
+- The Google engine is an unofficial free endpoint; if Google changes or
+  blocks it, offline Whisper is used instead.

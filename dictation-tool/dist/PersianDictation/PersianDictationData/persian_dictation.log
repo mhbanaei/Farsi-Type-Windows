@@ -1,0 +1,44 @@
+[22:00:29] starting Persian Dictation
+[22:00:29] tray icon failed (hwnd=2559626 hicon=300156731 ico='C:\\Users\\Hossein\\Desktop\\Git\\Farsi Type Windows\\dictation-tool\\dist\\PersianDictation\\PersianDictationData\\tray.ico' exists=True err=5/5)
+[22:00:29] tray icon not available
+[22:00:33] capture started (device=None)
+[22:01:01] capture stopped
+[22:01:02] google in 1.69s: '۱۲۳۴۵۶ سلام سلام سلام'
+[22:01:08] capture started (device=None)
+[22:01:15] google in 1.73s: 'پاشو بیا دیگه مرد نمونه دهن ما رو سرویس نکن'
+[22:01:16] capture stopped
+[22:01:37] capture started (device=None)
+[22:01:39] capture stopped
+[22:01:40] google in 0.78s: 'بیا دیگه'
+[22:01:44] capture started (device=None)
+[22:01:50] capture stopped
+[22:01:51] google in 1.20s: 'بیا دیگه عرفان پاشو بیا'
+[22:02:03] capture started (device=None)
+[22:02:04] capture stopped
+[22:02:05] google in 0.71s: ''
+[22:02:05] capture started (device=None)
+[22:02:23] google in 1.68s: ''
+[22:03:13] google in 1.78s: ''
+[22:03:34] google in 2.01s: ''
+[22:03:51] google in 1.86s: ''
+[22:04:04] google in 1.02s: ''
+[22:04:08] google in 0.72s: ''
+[22:04:30] google in 1.87s: ''
+[22:04:50] google in 2.11s: ''
+[22:05:10] google in 1.86s: ''
+[22:05:30] google in 1.75s: ''
+[22:07:05] google in 2.31s: ''
+[22:07:14] google in 1.16s: ''
+[22:13:21] starting Persian Dictation
+[22:13:21] tray icon failed (hwnd=10816088 hicon=450955845 ico='C:\\Users\\Hossein\\Desktop\\Git\\Farsi Type Windows\\dictation-tool\\dist\\PersianDictation\\PersianDictationData\\tray.ico' exists=True err=5/5)
+[22:13:21] tray icon not available
+[22:14:31] starting Persian Dictation
+[22:14:31] tray icon failed (hwnd=3804488 hicon=362417307 ico='C:\\Users\\Hossein\\Desktop\\Git\\Farsi Type Windows\\dictation-tool\\dist\\PersianDictation\\PersianDictationData\\tray.ico' exists=True err=5/5)
+[22:14:31] tray icon not available
+[22:15:58] starting Persian Dictation
+[22:15:58] tray icon failed (hwnd=123930906 hicon=558367073 ico='C:\\Users\\Hossein\\Desktop\\Git\\Farsi Type Windows\\dictation-tool\\dist\\PersianDictation\\PersianDictationData\\tray.ico' exists=True err=5/5)
+[22:15:58] tray icon not available
+[23:19:23] starting Persian Dictation
+[23:19:23] tray icon failed (hwnd=4786840 hicon=1077674661 ico='C:\\Users\\Hossein\\Desktop\\Git\\Farsi Type Windows\\dictation-tool\\dist\\PersianDictation\\PersianDictationData\\tray.ico' exists=True err=5/5)
+[23:19:23] tray icon not available
+[23:20:18] shutting down

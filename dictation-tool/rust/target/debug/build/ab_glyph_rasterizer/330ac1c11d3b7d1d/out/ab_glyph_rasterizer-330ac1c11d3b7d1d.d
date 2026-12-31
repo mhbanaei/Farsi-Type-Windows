@@ -1,0 +1,9 @@
+C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\ab_glyph_rasterizer/330ac1c11d3b7d1d\out\ab_glyph_rasterizer-330ac1c11d3b7d1d.d: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\geometry.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\raster.rs
+
+C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\ab_glyph_rasterizer/330ac1c11d3b7d1d\out\libab_glyph_rasterizer-330ac1c11d3b7d1d.rlib: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\geometry.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\raster.rs
+
+C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\ab_glyph_rasterizer/330ac1c11d3b7d1d\out\libab_glyph_rasterizer-330ac1c11d3b7d1d.rmeta: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\geometry.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\raster.rs
+
+C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\lib.rs:
+C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\geometry.rs:
+C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ab_glyph_rasterizer-0.1.10\src\raster.rs:

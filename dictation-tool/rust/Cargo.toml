@@ -1,0 +1,57 @@
+[package]
+name = "persian-dictation"
+version = "0.1.0"
+edition = "2021"
+description = "Persian voice typing for Windows - Rust rewrite"
+
+[dependencies]
+# Win32 API bindings
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_System_DataExchange",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_Security",
+] }
+
+# Audio capture
+cpal = "0.15"
+
+# HTTP client for Google speech
+reqwest = { version = "0.12", features = ["blocking", "native-tls"] }
+
+# FLAC encoding
+flacenc = "0.5"
+
+# JSON config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Error handling
+anyhow = "1.0"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Global hotkey
+global-hotkey = "0.6"
+
+# System tray
+tray-icon = "0.19"
+
+# GUI (egui)
+eframe = "0.31"
+egui = "0.31"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
