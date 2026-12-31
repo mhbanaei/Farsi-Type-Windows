@@ -1,8 +1,4 @@
-keyboard>=0.13
+playwright>=1.40
 pystray>=0.17
 Pillow>=9.0
-pywin32>=300
 plyer>=1.4
-playwright>=1.40
-sounddevice>=0.4
-psutil>=5.9
