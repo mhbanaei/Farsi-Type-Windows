@@ -1,9 +1,0 @@
-C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\accesskit_winit/e218cf8fad6167f3\out\accesskit_winit-e218cf8fad6167f3.d: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\mod.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\windows.rs
-
-C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\accesskit_winit/e218cf8fad6167f3\out\libaccesskit_winit-e218cf8fad6167f3.rlib: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\mod.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\windows.rs
-
-C:\Users\Hossein\Desktop\Git\Farsi Type Windows\dictation-tool\rust\target\debug\build\accesskit_winit/e218cf8fad6167f3\out\libaccesskit_winit-e218cf8fad6167f3.rmeta: C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\lib.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\mod.rs C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\windows.rs
-
-C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\lib.rs:
-C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\mod.rs:
-C:\Users\Hossein\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.23.1\src\platform_impl\windows.rs:

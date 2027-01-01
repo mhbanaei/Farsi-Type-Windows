@@ -4,10 +4,11 @@
 Pipeline
 --------
 microphone (sounddevice, 16 kHz mono) -> energy VAD (phrase endpointing)
--> Google Web Speech (same free engine behind Google Docs voice typing)
-   with automatic offline faster-whisper fallback on failure
+-> offline faster-whisper (primary; no account or API key needed) with
+   optional Google Cloud Speech-to-Text when signed in with Google
 -> the complete text of each finished phrase is inserted into the app's
-   dark, editable chat box.
+   dark, editable chat box and typed directly into the focused field of the
+   target window with SendInput Unicode (the clipboard is never touched).
 
 UI: compact dark floating window (drag by the top bar), tray icon, and a
 global hotkey (default Ctrl+Alt+D, changeable in Settings).
@@ -19,14 +20,12 @@ import json
 import math
 import os
 import queue
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import traceback
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import deque
 from ctypes import (
     c_uint, c_int, c_ushort, c_size_t, c_ssize_t, c_long, c_bool,
@@ -36,10 +35,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import auth
+import cloud_speech
+import injector
 import updater
 
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.1"
 
 
 # ── Config, paths, logging ──────────────────────────────────────────────────
@@ -104,6 +106,8 @@ MODELS_DIR = find_models_dir(app_data_dir())
 
 MODEL_NAME = "large-v3-turbo"
 MODEL_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+MODEL_FILES = ("config.json", "model.bin", "preprocessor_config.json",
+               "tokenizer.json", "vocabulary.json")
 
 
 def cached_model_root():
@@ -119,9 +123,97 @@ def cached_model_root():
         try:
             if folder.is_dir() and any(folder.glob("snapshots/*/model.bin")):
                 return m
+            if (local_model_dir(m) / "model.bin").is_file():
+                return m
         except OSError:
             continue
     return None
+
+
+def local_model_dir(models_root):
+    """Plain folder with real model files (no Hugging Face cache symlinks)."""
+    return Path(models_root) / "local" / MODEL_NAME
+
+
+def _cached_snapshot(models_root):
+    """Return the newest cached snapshot that has all model files."""
+    repo = MODEL_REPO.replace("/", "--")
+    snaps = Path(models_root) / f"models--{repo}" / "snapshots"
+    try:
+        dirs = sorted(snaps.iterdir(), reverse=True)
+    except OSError:
+        return None
+    for d in dirs:
+        try:
+            if d.is_dir() and all(
+                    os.path.isfile(os.path.realpath(d / f))
+                    for f in MODEL_FILES):
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def _model_files_ok(folder):
+    try:
+        for f in MODEL_FILES:
+            p = Path(folder) / f
+            if p.is_symlink() or not p.is_file() or p.stat().st_size <= 0:
+                return False
+        with open(Path(folder) / "model.bin", "rb") as fh:
+            fh.read(16)
+        return True
+    except OSError:
+        return False
+
+
+def prepare_local_model(models_root):
+    """Build a symlink-free model folder from the cached download.
+
+    CTranslate2 could not open model.bin through Hugging Face cache symlinks
+    in the frozen app. Hard links (or copies) in a normal folder avoid the
+    symlink cache layout. Returns the folder Path, or None if not ready.
+    """
+    snap = _cached_snapshot(models_root)
+    dest = local_model_dir(models_root)
+    if snap is None:
+        return dest if _model_files_ok(dest) else None
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in MODEL_FILES:
+            src = Path(os.path.realpath(snap / name))
+            dst = dest / name
+            if dst.is_file() and not dst.is_symlink():
+                try:
+                    if dst.stat().st_size == src.stat().st_size:
+                        continue
+                except OSError:
+                    pass
+            try:
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+            except OSError:
+                pass
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        if _model_files_ok(dest):
+            return dest
+        log(f"offline model folder is incomplete: {dest}")
+    except Exception as e:
+        log(f"could not prepare offline model folder: {e}")
+    return None
+
+
+def download_offline_model(models_root):
+    """Download the model into the local folder as real files (no symlinks)."""
+    from huggingface_hub import snapshot_download
+    dest = local_model_dir(models_root)
+    dest.mkdir(parents=True, exist_ok=True)
+    snapshot_download(MODEL_REPO, local_dir=str(dest),
+                      allow_patterns=list(MODEL_FILES))
+    return dest if _model_files_ok(dest) else None
 
 
 def writable_models_dir():
@@ -189,6 +281,9 @@ DEFAULT_CONFIG = {
     "device": "auto",
     "pos": None,
     "auto_update": True,
+    "prefer_cloud": True,
+    "first_run_done": False,
+    "auto_start": False,
 }
 
 
@@ -222,6 +317,52 @@ def save_config(cfg):
             f.write(payload)
     except Exception as e:
         log(f"config direct save failed ({e})")
+
+
+# ── Windows auto-start ──────────────────────────────────────────────────────
+
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "PersianDictation"
+
+
+def _launch_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{Path(__file__).resolve()}"'
+
+
+def set_auto_start(enabled):
+    """Add or remove the app from the current user's startup registry."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                                  _launch_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as e:
+        log(f"auto-start change failed: {e}")
+        return False
+
+
+def is_auto_start():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
+                            winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, AUTOSTART_NAME)
+            return bool(val)
+    except FileNotFoundError:
+        return False
+    except Exception as e:
+        log(f"auto-start read failed: {e}")
+        return False
 
 
 # ── Hotkeys ─────────────────────────────────────────────────────────────────
@@ -298,31 +439,6 @@ class _WNDCLASSEXW(ctypes.Structure):
                 ("hIconSm", wintypes.HANDLE))
 
 
-class _KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", c_ushort), ("wScan", c_ushort), ("dwFlags", c_uint),
-                ("time", c_uint), ("dwExtraInfo", c_size_t)]
-
-
-class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", c_long), ("dy", c_long), ("mouseData", c_uint),
-                ("dwFlags", c_uint), ("time", c_uint),
-                ("dwExtraInfo", c_size_t)]
-
-
-class _HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [("uMsg", c_uint), ("wParamL", c_ushort),
-                ("wParamH", c_ushort)]
-
-
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT),
-                ("hi", _HARDWAREINPUT)]
-
-
-class _INPUT(ctypes.Structure):
-    _fields_ = [("type", c_uint), ("u", _INPUT_UNION)]
-
-
 class _NOTIFYICONDATAW(ctypes.Structure):
     _fields_ = (
         ("cbSize", c_uint), ("hWnd", c_void_p), ("uID", c_uint),
@@ -379,10 +495,6 @@ def _setup_winapi():
         [ctypes.c_ubyte, ctypes.c_ubyte, c_uint, c_size_t], None)
     sig(user32.AttachThreadInput, [c_uint, c_uint, c_bool], c_bool)
     sig(user32.SetForegroundWindow, [wintypes.HWND], c_bool)
-    sig(user32.OpenClipboard, [wintypes.HWND], c_bool)
-    sig(user32.EmptyClipboard, [], c_bool)
-    sig(user32.SetClipboardData, [c_uint, wintypes.HANDLE], wintypes.HANDLE)
-    sig(user32.CloseClipboard, [], c_bool)
     sig(user32.CreatePopupMenu, [], c_void_p)
     sig(user32.AppendMenuW, [c_void_p, c_uint, c_size_t, wintypes.LPCWSTR],
         c_bool)
@@ -392,7 +504,6 @@ def _setup_winapi():
     sig(user32.DestroyMenu, [c_void_p], c_bool)
     sig(user32.GetParent, [wintypes.HWND], wintypes.HWND)
     sig(user32.SetWindowRgn, [wintypes.HWND, c_void_p, c_bool], c_int)
-    sig(user32.SendInput, [c_uint, POINTER(_INPUT), c_int], c_uint)
     sig(shell32.Shell_NotifyIconW, [c_uint, POINTER(_NOTIFYICONDATAW)], c_bool)
     sig(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HINSTANCE)
     sig(kernel32.GetCurrentThreadId, [], c_uint)
@@ -400,10 +511,6 @@ def _setup_winapi():
         wintypes.HANDLE)
     sig(kernel32.GetLastError, [], c_uint)
     sig(kernel32.SetLastError, [c_uint], None)
-    sig(kernel32.GlobalAlloc, [c_uint, c_size_t], wintypes.HANDLE)
-    sig(kernel32.GlobalLock, [wintypes.HANDLE], c_void_p)
-    sig(kernel32.GlobalUnlock, [wintypes.HANDLE], c_bool)
-    sig(kernel32.GlobalFree, [wintypes.HANDLE], wintypes.HANDLE)
     sig(kernel32.CloseHandle, [wintypes.HANDLE], c_bool)
     sig(gdi32.CreateRoundRectRgn,
         [c_int, c_int, c_int, c_int, c_int, c_int], c_void_p)
@@ -569,11 +676,14 @@ class TrayIcon:
     WM_LBUTTONDBLCLK = 0x0203
     WM_RBUTTONUP = 0x0205
 
-    def __init__(self, ico_path, tooltip, on_open, on_exit):
+    def __init__(self, ico_path, tooltip, on_open, on_exit, on_toggle=None, on_settings=None):
         self.ico_path = ico_path or ""
         self.tooltip = (tooltip or "Persian Dictation")[:120]
         self.on_open = on_open
         self.on_exit = on_exit
+        self.on_toggle = on_toggle
+        self.on_settings = on_settings
+        self._listening = False
         self.hwnd = None
         self.hicon = None
         self.available = False
@@ -627,7 +737,9 @@ class TrayIcon:
         if not menu:
             return
         user32.AppendMenuW(menu, 0x0000, 1, "Open Persian Dictation")
-        user32.AppendMenuW(menu, 0x0000, 2, "Exit")
+        user32.AppendMenuW(menu, 0x0000, 2, "Stop Voice Typing" if self._listening else "Start Voice Typing")
+        user32.AppendMenuW(menu, 0x0000, 3, "Settings")
+        user32.AppendMenuW(menu, 0x0000, 4, "Exit")
         pt = wintypes.POINT()
         user32.GetCursorPos(byref(pt))
         user32.SetForegroundWindow(hwnd)
@@ -637,7 +749,14 @@ class TrayIcon:
         if cmd == 1:
             self._call(self.on_open, "tray open error")
         elif cmd == 2:
+            self._call(self.on_toggle, "tray toggle error")
+        elif cmd == 3:
+            self._call(self.on_settings, "tray settings error")
+        elif cmd == 4:
             self._call(self.on_exit, "tray exit error")
+
+    def set_listening(self, on):
+        self._listening = bool(on)
 
     def _run(self):
         @WNDPROC
@@ -698,9 +817,7 @@ BLOCK = 512  # 32 ms
 
 _TRANS = str.maketrans({"\u064a": "\u06cc", "\u0643": "\u06a9"})
 
-GOOGLE_ENDPOINT = "https://www.google.com/speech-api/v2/recognize"
-GOOGLE_KEY = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"
-GOOGLE_LANG = {"fa": "fa-IR", "en": "en-US"}
+SPEECH_LANG = {"fa": "fa-IR", "en": "en-US"}
 
 
 def clean_text(text):
@@ -727,44 +844,13 @@ def _flac_bytes(audio):
     return buf.getvalue()
 
 
-def google_recognize(audio, language="fa-IR", timeout=20):
-    """Call Google Web Speech (same free engine behind Chrome/Docs voice typing)."""
-    if len(audio) < int(0.2 * SAMPLE_RATE):
-        return ""
-    flac = _flac_bytes(audio)
-    params = urllib.parse.urlencode({
-        "client": "chromium", "lang": language, "key": GOOGLE_KEY, "pFilter": 0,
-    })
-    req = urllib.request.Request(
-        GOOGLE_ENDPOINT + "?" + params, data=flac,
-        headers={"Content-Type": "audio/x-flac; rate=16000",
-                 "User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", "replace")
-    parts = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        for res in obj.get("result", []):
-            alts = res.get("alternative") or []
-            if alts and alts[0].get("transcript"):
-                t = clean_text(alts[0]["transcript"])
-                if t and (not parts or parts[-1] != t):
-                    parts.append(t)
-    return clean_text(" ".join(parts))
-
-
 # ── Speech engine (final phrase text; Google with offline Whisper fallback) ─
 
 class DictationEngine:
-    def __init__(self, config, notify):
+    def __init__(self, config, notify, google_auth=None):
         self.cfg = config
         self.notify = notify
+        self.google_auth = google_auth
         self.model = None
         self.device = None
         self.loading = False
@@ -776,7 +862,7 @@ class DictationEngine:
         self._stream = None
         self._capture_lock = threading.Lock()
         self._stop = threading.Event()
-        self._prefer_whisper = False
+        self._prefer_offline = False
         threading.Thread(target=self._audio_loop, daemon=True).start()
         threading.Thread(target=self._worker_loop, daemon=True).start()
 
@@ -789,6 +875,13 @@ class DictationEngine:
             models_root = cached_model_root() or writable_models_dir()
             models_root.mkdir(parents=True, exist_ok=True)
             log(f"models dir: {models_root}")
+            model_path = prepare_local_model(models_root)
+            if model_path is None:
+                log(f"downloading offline model '{MODEL_NAME}'")
+                model_path = download_offline_model(models_root)
+                if model_path is None:
+                    raise RuntimeError("offline model files are incomplete")
+            log(f"model folder: {model_path}")
             prefer = str(self.cfg.get("device", "auto") or "auto").lower()
             attempts = {"cuda": ["cuda"], "cpu": ["cpu"]}.get(
                 prefer, ["cuda", "cpu"])
@@ -799,8 +892,8 @@ class DictationEngine:
                 try:
                     ctype = "float16" if dev == "cuda" else "int8"
                     log(f"loading offline model '{key}' on {dev} ({ctype})")
-                    m = WhisperModel(key, device=dev, compute_type=ctype,
-                                     download_root=str(models_root))
+                    m = WhisperModel(str(model_path), device=dev,
+                                     compute_type=ctype, local_files_only=True)
                     # Warm-up runs a real encode; if CUDA/cuBLAS is missing,
                     # fall back to CPU here instead of failing mid-speech.
                     try:
@@ -928,7 +1021,7 @@ class DictationEngine:
                 log(f"could not start capture: {e}")
                 self.notify("capture_error", str(e))
                 return
-            self._prefer_whisper = False
+            self._prefer_offline = False
             self.listening = True
             self.notify("state", "listening")
         else:
@@ -1011,18 +1104,43 @@ class DictationEngine:
         log(f"whisper in {time.time()-t0:.2f}s: {text!r}")
         return text
 
+    def _cloud_ready(self):
+        ga = self.google_auth
+        if ga is None or self._prefer_offline:
+            return False
+        if not self.cfg.get("prefer_cloud", True):
+            return False
+        return bool(ga.configured and ga.signed_in)
+
+    def _transcribe_cloud(self, audio, lang):
+        token = self.google_auth.get_access_token()
+        flac = _flac_bytes(audio)
+        text = cloud_speech.recognize(
+            flac, token, language=lang,
+            project_id=self.google_auth.project_id)
+        return clean_text(text)
+
     def _transcribe(self, audio):
-        if not self._prefer_whisper:
-            lang = GOOGLE_LANG.get(self.cfg.get("language", "fa"), "fa-IR")
+        lang = SPEECH_LANG.get(self.cfg.get("language", "fa"), "fa-IR")
+        if self._cloud_ready():
             t0 = time.time()
             try:
-                text = google_recognize(audio, lang, timeout=20)
-                log(f"google in {time.time()-t0:.2f}s: {text!r}")
+                text = self._transcribe_cloud(audio, lang)
+                log(f"google cloud in {time.time()-t0:.2f}s: {text!r}")
                 return text
             except Exception as e:
-                self._prefer_whisper = True
-                log(f"google failed ({e}); falling back to offline Whisper")
-                self.notify("notice", "Google unavailable - using offline Whisper")
+                self._prefer_offline = True
+                status = getattr(e, "status", 0)
+                if status in (401, 403):
+                    log(f"google cloud refused ({e}); using offline Whisper")
+                    self.notify(
+                        "notice",
+                        "Google sign-in problem - using offline Whisper")
+                else:
+                    log(f"google cloud failed ({e}); using offline Whisper")
+                    self.notify(
+                        "notice",
+                        "Online speech unavailable - using offline Whisper")
         return self._transcribe_whisper(audio)
 
     def _safe_transcribe(self, audio):
@@ -1220,6 +1338,13 @@ class App:
         self._images = {}
         self._target_hwnd = None
         self._root_hwnd = 0
+        self.google_auth = None
+        self._auth_busy = False
+        self._auth_status_text = ""
+        self.account_win = None
+        self.account_status = None
+        self.account_action_btn = None
+        self.account_close_btn = None
         # widgets
         self.top_canvas = None
         self.chat_canvas = None
@@ -1237,6 +1362,8 @@ class App:
         self.update_btn = None
         self.update_status = None
         self.auto_update_var = None
+        self.account_info = None
+        self.account_btn = None
         self._update_busy = False
         self._update_status_text = ""
         self._mic_name_to_id = {}
@@ -1299,7 +1426,7 @@ class App:
         elif kind == "text":
             text = str(payload)
             self._insert_text(text)
-            self._paste_to_target(text)
+            self._type_to_target(text)
         elif kind == "level":
             self._set_level(float(payload))
 
@@ -1463,6 +1590,11 @@ class App:
                 self.engine.set_listening(False)
             self._refresh_mic_visual()
             self._update_placeholder()
+            if self.tray is not None:
+                try:
+                    self.tray.set_listening(False)
+                except Exception:
+                    pass
             return
         if capture and target_hwnd is None:
             try:
@@ -1484,6 +1616,11 @@ class App:
             self.engine.set_listening(True)
         self._refresh_mic_visual()
         self._update_placeholder()
+        if self.tray is not None:
+            try:
+                self.tray.set_listening(True)
+            except Exception:
+                pass
 
     def _focus_window(self, hwnd):
         if not hwnd or not user32.IsWindow(hwnd):
@@ -1517,67 +1654,36 @@ class App:
             log(f"focus window failed: {e}")
             return False
 
-    def _set_clipboard_text(self, text):
-        data = text.encode("utf-16-le") + b"\x00\x00"
-        h = kernel32.GlobalAlloc(0x0002 | 0x0040, len(data))
-        if not h:
-            return False
-        ptr = kernel32.GlobalLock(h)
-        if not ptr:
-            kernel32.GlobalFree(h)
-            return False
-        ctypes.memmove(ptr, data, len(data))
-        kernel32.GlobalUnlock(h)
-        for _ in range(5):
-            if user32.OpenClipboard(None):
-                break
-            time.sleep(0.02)
-        else:
-            kernel32.GlobalFree(h)
-            return False
-        user32.EmptyClipboard()
-        ok = bool(user32.SetClipboardData(13, h))  # CF_UNICODETEXT
-        user32.CloseClipboard()
-        if not ok:
-            kernel32.GlobalFree(h)
-            return False
-        return True
-
-    def _send_paste_keys(self):
-        presses = ((0x11, 0), (0x56, 0), (0x56, 0x0002), (0x11, 0x0002))
-        events = (_INPUT * len(presses))()
-        for event, (vk, flags) in zip(events, presses):
-            event.type = 1  # INPUT_KEYBOARD
-            event.u.ki.wVk = vk
-            event.u.ki.dwFlags = flags
-        user32.SendInput(len(events), events, sizeof(_INPUT))
-
-    def _paste_to_target(self, text):
+    def _type_to_target(self, text):
         hwnd = self._target_hwnd
         if not hwnd or not text:
             return
+        if self._is_own_window(hwnd):
+            return
         if not self._focus_window(hwnd):
-            log("paste skipped: target window is not available")
+            log("typing skipped: target window is not available")
             self._target_hwnd = None
             self._flash_status("Target window not found", RED, 3000)
             return
         try:
-            time.sleep(0.08)
+            time.sleep(0.05)
             if user32.GetForegroundWindow() != hwnd:
                 self._focus_window(hwnd)
                 time.sleep(0.05)
             if user32.GetForegroundWindow() != hwnd:
-                log("paste skipped: could not focus target window")
+                log("typing skipped: could not focus target window")
                 self._target_hwnd = None
                 self._flash_status("Could not focus target window", RED, 3000)
                 return
-            if self._set_clipboard_text(text):
-                self._send_paste_keys()
-                self._flash_status("Pasted", GREEN, 1500)
+            sent, ok, err = injector.send_text(text, target_hwnd=hwnd)
+            if ok:
+                log(f"typed {sent} UTF-16 units into target window")
+                self._flash_status("Typed", GREEN, 1500)
             else:
-                self._flash_status("Clipboard failed", RED, 3000)
+                log(f"typing stopped after {sent} units: {err}")
+                self._flash_status(str(err)[:44], RED, 3500)
         except Exception as e:
-            log(f"paste to target failed: {e}")
+            log(f"typing to target failed: {e}")
 
     def _show_window(self, focus=True):
         if self.root is None:
@@ -1586,6 +1692,25 @@ class App:
         self.root.lift()
         if focus:
             self.root.focus_force()
+
+    def _tray_toggle(self):
+        """Toggle listening from the tray menu."""
+        try:
+            fg = user32.GetForegroundWindow()
+        except Exception:
+            fg = None
+        target = fg if (fg and not self._is_own_window(fg)) else None
+        self.toggle_listening(target_hwnd=target, capture=False)
+        if self.tray is not None:
+            try:
+                self.tray.set_listening(self._listening)
+            except Exception:
+                pass
+
+    def _tray_open_settings(self):
+        """Open settings from the tray menu."""
+        self._show_window(focus=False)
+        self._open_settings()
 
     def _on_close_click(self):
         """X button: hide to the system tray (exit if tray is unavailable)."""
@@ -1709,11 +1834,25 @@ class App:
             return
         if self.engine is not None and self.engine.model is not None:
             dev = "GPU (CUDA)" if self.engine.device == "cuda" else "CPU"
-            txt = f"Google speech (online)  ·  offline fallback ready on {dev}"
+            fallback = f"offline Whisper ready on {dev}"
         elif self.engine is not None and self.engine.error:
-            txt = "Google speech (online)  ·  offline fallback error"
+            fallback = "offline Whisper error"
         else:
-            txt = "Google speech (online)  ·  offline Whisper starts if needed"
+            fallback = "offline Whisper starts if needed"
+        ga = self.google_auth
+        if self.engine is not None:
+            cloud_on = self.engine._cloud_ready()
+        else:
+            cloud_on = bool(ga is not None and ga.configured and ga.signed_in
+                            and self.cfg.get("prefer_cloud", True))
+        if cloud_on:
+            who = ga.email if ga is not None else ""
+            txt = ("Google Cloud speech (" + (who or "signed in")
+                   + f")  ·  {fallback}")
+        elif ga is not None and ga.configured and not ga.signed_in:
+            txt = f"Offline speech  ·  not signed in  ·  {fallback}"
+        else:
+            txt = f"Offline speech (local, no account)  ·  {fallback}"
         self.settings_info.config(text=txt)
 
     # ── windows (borderless dark, rounded) ──────────────────────────────────
@@ -1782,10 +1921,17 @@ class App:
             self.update_btn = None
             self.update_status = None
             self.auto_update_var = None
+            self.account_info = None
+            self.account_btn = None
         elif top is self.help_win:
             self.help_win = None
         elif top is self.record_win:
             self.record_win = None
+        elif top is self.account_win:
+            self.account_win = None
+            self.account_status = None
+            self.account_action_btn = None
+            self.account_close_btn = None
 
     def _bind_window_drag(self, widget, win):
         def start(e):
@@ -1971,18 +2117,266 @@ class App:
             return
         self._exit_app()
 
+    # ── Google account ──────────────────────────────────────────────────────
+    def _mark_first_run_done(self):
+        if not self.cfg.get("first_run_done"):
+            self.cfg["first_run_done"] = True
+            save_config(self.cfg)
+
+    def _maybe_show_first_run(self):
+        if self._closing:
+            return
+        if self.cfg.get("first_run_done"):
+            return
+        ga = self.google_auth
+        if ga is not None and ga.signed_in:
+            self._mark_first_run_done()
+            return
+        self._open_account_dialog(first_run=True)
+
+    def _set_auth_status(self, text, color=None):
+        self._auth_status_text = text
+        self._refresh_account_ui()
+        self._refresh_account_dialog()
+
+    def _refresh_account_ui(self):
+        ga = self.google_auth
+        info = self.account_info
+        btn = self.account_btn
+        if info is not None:
+            try:
+                exists = info.winfo_exists()
+            except Exception:
+                exists = False
+            if exists:
+                if self._auth_busy:
+                    info.config(text=self._auth_status_text or "Signing in...",
+                                fg=AMBER)
+                elif ga is not None and ga.signed_in:
+                    info.config(
+                        text="Google: signed in as "
+                        + (ga.email or "your account"), fg=GREEN)
+                elif ga is not None and ga.configured:
+                    info.config(
+                        text=self._auth_status_text or "Google: not signed in",
+                        fg=MUTED)
+                else:
+                    info.config(
+                        text="Google: not set up - using offline speech",
+                        fg=MUTED)
+        if btn is not None:
+            try:
+                exists = btn.winfo_exists()
+            except Exception:
+                exists = False
+            if exists:
+                if self._auth_busy:
+                    btn.config(state="disabled")
+                elif ga is not None and ga.signed_in:
+                    btn.config(text="Sign out", state="normal")
+                elif ga is not None and ga.configured:
+                    btn.config(text="Sign in with Google", state="normal")
+                else:
+                    btn.config(text="Sign in with Google", state="disabled")
+
+    def _on_account_button(self):
+        ga = self.google_auth
+        if ga is not None and ga.signed_in:
+            self._sign_out_google()
+        else:
+            self._start_google_sign_in()
+
+    def _refresh_account_dialog(self):
+        status = self.account_status
+        action = self.account_action_btn
+        close = self.account_close_btn
+        if self.account_win is None:
+            return
+        try:
+            if not self.account_win.winfo_exists():
+                return
+        except Exception:
+            return
+        ga = self.google_auth
+        configured = bool(ga is not None and ga.configured)
+        if self._auth_busy:
+            if status is not None:
+                status.config(
+                    text=self._auth_status_text
+                    or "Waiting for Google sign-in...", fg=ACCENT)
+            if action is not None:
+                action.config(state="disabled")
+            if close is not None:
+                close.config(state="normal")
+            return
+        if ga is not None and ga.signed_in:
+            email = ga.email or "your Google account"
+            text = ("Signed in as " + email + ".\n\n"
+                    "Online speech uses Google Cloud Speech-to-Text. "
+                    "Offline Whisper stays available as the fallback.")
+            action_text = "Sign out"
+            action_state = "normal"
+            close_text = "Close"
+        elif configured:
+            text = ("Sign in with your Google account to use Google Cloud "
+                    "speech. Offline Whisper works without an account. "
+                    "Sign-in happens in your browser; the app never sees "
+                    "your password.")
+            action_text = "Sign in with Google"
+            action_state = "normal"
+            close_text = "Continue offline"
+        else:
+            text = ("Google sign-in is not set up in this build. The app uses "
+                    "offline Whisper speech. To enable Google Cloud speech, "
+                    "put your own OAuth client ID in oauth.json or set "
+                    "PD_GOOGLE_CLIENT_ID (see README).")
+            action_text = "Sign in with Google"
+            action_state = "disabled"
+            close_text = "Continue offline"
+        if (self._auth_status_text
+                and self._auth_status_text.startswith("Sign-in failed")):
+            text = self._auth_status_text + "\n\n" + text
+        if status is not None:
+            status.config(text=text, fg=TEXT if configured else MUTED)
+        if action is not None:
+            action.config(text=action_text, state=action_state)
+        if close is not None:
+            close.config(text=close_text)
+
+    def _open_account_dialog(self, first_run=False):
+        if self.account_win is not None:
+            try:
+                if self.account_win.winfo_exists():
+                    self.account_win.lift()
+                    self.account_win.focus_force()
+                    return
+            except Exception:
+                pass
+        aw, ah = 384, 300
+        top, header, body = self._make_dark_dialog(aw, ah, "Google account")
+        self.account_win = top
+        self.account_status = tk.Label(
+            body, text="", bg=BG, fg=TEXT, font=("Segoe UI", 9),
+            justify="left", anchor="w", wraplength=336)
+        self.account_status.pack(fill="x", pady=(4, 0))
+        btns = tk.Frame(body, bg=BG)
+        btns.pack(side="bottom", fill="x", pady=(10, 0))
+        self.account_action_btn = tk.Button(
+            btns, text="Sign in with Google",
+            command=self._on_account_button,
+            bg="#3b6f96", fg="#ffffff", activebackground="#4a84b0",
+            activeforeground="#ffffff", disabledforeground="#93a7b8",
+            relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
+            font=("Segoe UI", 9, "bold"))
+        self.account_action_btn.pack(side="left")
+        self.account_close_btn = tk.Button(
+            btns, text="Continue offline",
+            command=lambda: self._close_account_dialog(top),
+            bg=BTN_BG, fg=TEXT, activebackground=BTN_HOVER,
+            activeforeground=TEXT, relief="flat", bd=0, padx=12, pady=6,
+            cursor="hand2", font=("Segoe UI", 9))
+        self.account_close_btn.pack(side="right")
+        self._refresh_account_dialog()
+
+    def _close_account_dialog(self, top):
+        self._mark_first_run_done()
+        self._close_dialog(top)
+
+    def _start_google_sign_in(self, open_browser=True):
+        ga = self.google_auth
+        if self._auth_busy:
+            return
+        if ga is None or not ga.configured:
+            self._set_auth_status(
+                "Google sign-in is not configured in this build.", MUTED)
+            return
+        self._auth_busy = True
+        self._auth_status_text = "Opening browser for Google sign-in..."
+        self._refresh_account_ui()
+        self._refresh_account_dialog()
+
+        def worker():
+            try:
+                tokens = ga.sign_in(
+                    open_browser=(None if open_browser
+                                  else (lambda url: False)),
+                    on_status=self._auth_worker_status)
+            except Exception as e:
+                msg = str(e)
+                log(f"google sign-in failed: {msg}")
+                self._post(lambda: self._sign_in_finished(None, msg))
+                return
+            self._post(lambda: self._sign_in_finished(tokens, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _auth_worker_status(self, text):
+        self._post(lambda: self._set_auth_status(str(text), ACCENT))
+
+    def _sign_in_finished(self, tokens, error):
+        self._auth_busy = False
+        if error is not None:
+            self._auth_status_text = "Sign-in failed: " + str(error)[:90]
+            log("google sign-in did not complete")
+            self._refresh_account_ui()
+            self._refresh_account_dialog()
+            self._update_settings_info()
+            self._flash_status("Google sign-in failed", AMBER, 4000)
+            return
+        email = str((tokens or {}).get("email") or "")
+        self._auth_status_text = ""
+        self._mark_first_run_done()
+        log("google sign-in succeeded" + (f" ({email})" if email else ""))
+        self._refresh_account_ui()
+        self._refresh_account_dialog()
+        self._update_settings_info()
+        self._flash_status("Signed in to Google", GREEN, 2500)
+
+    def _sign_out_google(self):
+        ga = self.google_auth
+        if self._auth_busy or ga is None:
+            return
+        self._auth_busy = True
+        self._auth_status_text = "Signing out..."
+        self._refresh_account_ui()
+        self._refresh_account_dialog()
+
+        def worker():
+            try:
+                ga.sign_out()
+            except Exception as e:
+                self._post(lambda: self._sign_out_finished(str(e)))
+                return
+            self._post(lambda: self._sign_out_finished(None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sign_out_finished(self, error):
+        self._auth_busy = False
+        self._auth_status_text = ""
+        if error:
+            log(f"google sign-out error: {error}")
+        else:
+            log("google sign-out done")
+        self._refresh_account_ui()
+        self._refresh_account_dialog()
+        self._update_settings_info()
+        self._flash_status("Signed out of Google", MUTED, 2000)
+
     def _open_settings(self):
         if self.settings_win is not None and self.settings_win.winfo_exists():
             self.settings_win.lift()
             self.settings_win.focus_force()
             return
-        sw, sh = 384, 392
+        sw, sh = 384, 452
         top, header, body = self._make_dark_dialog(sw, sh, "Settings")
         self.settings_win = top
         self._dark_combobox_style(top)
         self.update_btn = None
         self.update_status = None
         self.auto_update_var = None
+        self.account_info = None
+        self.account_btn = None
         body.columnconfigure(1, weight=1)
 
         def label(row, text, pady=(12, 0)):
@@ -2042,8 +2436,23 @@ class App:
                                       justify="left", wraplength=336)
         self.settings_info.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        acc = tk.Frame(body, bg=BG)
+        acc.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self.account_info = tk.Label(
+            acc, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8),
+            anchor="w", justify="left")
+        self.account_info.pack(side="left", fill="x", expand=True)
+        self.account_btn = tk.Button(
+            acc, text="Sign in with Google",
+            command=self._on_account_button,
+            bg=BTN_BG, fg=TEXT, activebackground=BTN_HOVER,
+            activeforeground=TEXT, disabledforeground=MUTED,
+            relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+            font=("Segoe UI", 9))
+        self.account_btn.pack(side="right")
+
         upd = tk.Frame(body, bg=BG)
-        upd.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        upd.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         self.auto_update_var = tk.BooleanVar(
             value=bool(self.cfg.get("auto_update", True)))
         tk.Checkbutton(
@@ -2065,11 +2474,11 @@ class App:
             body, text=self._update_status_text or f"Installed version: v{APP_VERSION}",
             bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w",
             justify="left", wraplength=336)
-        self.update_status.grid(row=6, column=0, columnspan=2, sticky="w",
+        self.update_status.grid(row=7, column=0, columnspan=2, sticky="w",
                                 pady=(6, 0))
 
         btns = tk.Frame(body, bg=BG)
-        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        btns.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         tk.Button(btns, text="Clear text", command=self._clear_transcript,
                   bg=BTN_BG, fg=TEXT, activebackground=BTN_HOVER,
                   activeforeground=TEXT, relief="flat", bd=0, padx=12, pady=6,
@@ -2078,6 +2487,7 @@ class App:
                   bg="#3b6f96", fg="#ffffff", activebackground="#4a84b0",
                   activeforeground="#ffffff", relief="flat", bd=0, padx=18, pady=6,
                   cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="right")
+        self._refresh_account_ui()
         self._update_settings_info()
 
     def _open_help(self):
@@ -2085,24 +2495,24 @@ class App:
             self.help_win.lift()
             self.help_win.focus_force()
             return
-        hw, hh = 372, 292
+        hw, hh = 372, 316
         top, header, body = self._make_dark_dialog(hw, hh, "How to use")
         self.help_win = top
         lines = [
             "1. Click the blue mic (or press the shortcut) and speak.",
-            "2. When you pause, the text is added to the box.",
-            "3. Click the box to edit the text normally.",
-            "4. Gear: shortcut, microphone, updates.",
-            "5. X hides the window to the system tray; the tray icon",
-            "    opens it again or exits the app.",
+            "2. When you pause, the text is typed into the focused field.",
+            "3. The same text is added to the app box for editing.",
+            "4. No clipboard is used; your copied text stays unchanged.",
+            "5. Gear: shortcut, microphone, Google account, updates.",
+            "6. X hides the window to the tray; the tray icon opens it.",
         ]
         for line in lines:
             tk.Label(body, text=line, bg=BG, fg="#d6d6d6", font=("Segoe UI", 10),
                      anchor="w", justify="left").pack(fill="x", pady=(4, 0))
         tk.Label(body, bg=BG, fg=MUTED, font=("Segoe UI", 8), justify="left",
                  anchor="w", wraplength=330,
-                 text="Google speech works online. Offline Whisper starts "
-                      "automatically if Google is unavailable.").pack(
+                 text="Offline Whisper works without an account. Sign in "
+                      "with Google to use Google Cloud speech.").pack(
             fill="x", pady=(12, 0))
         tk.Button(body, text="Got it", command=lambda: self._close_dialog(top),
                   bg="#3b6f96", fg="#ffffff", activebackground="#4a84b0",
@@ -2266,7 +2676,9 @@ class App:
         self.tray = TrayIcon(
             ico_path, "Persian Dictation - click to open",
             lambda: self._post(self._show_window),
-            lambda: self._post(self._exit_app))
+            lambda: self._post(self._exit_app),
+            lambda: self._post(self._tray_toggle),
+            lambda: self._post(self._tray_open_settings))
         if not self.tray.available:
             log("tray icon unavailable; the window stays open and the X button "
                 "exits the app")
@@ -2291,9 +2703,17 @@ class App:
                 self._flash_status("Shortcut unavailable - open Settings", RED, 6000)
 
         self._start_tray()
-        self.engine = DictationEngine(self.cfg, self._notify)
+        self.google_auth = auth.GoogleAuth(app_data_dir())
+        if self.google_auth.configured:
+            who = self.google_auth.email if self.google_auth.signed_in else ""
+            log("google sign-in configured"
+                + (f" (signed in as {who})" if who else " (not signed in)"))
+        else:
+            log("google sign-in not configured; offline speech only")
+        self.engine = DictationEngine(self.cfg, self._notify, self.google_auth)
         self._set_state("ready")
         self._pump()
+        self.root.after(700, self._maybe_show_first_run)
         if self.cfg.get("auto_update", True):
             self.root.after(
                 4000, lambda: None if self._closing else self._check_updates(manual=False))

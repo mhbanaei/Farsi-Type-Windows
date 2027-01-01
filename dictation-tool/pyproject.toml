@@ -1,6 +1,6 @@
 [project]
 name = "persian-dictation"
-version = "2.1.0"
+version = "2.2.1"
 description = "Persian voice typing for Windows with offline Whisper fallback"
 requires-python = ">=3.11"
 dependencies = [

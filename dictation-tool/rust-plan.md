@@ -1,5 +1,12 @@
 # Rust Rewrite Plan: Persian Dictation (Minimal Native Windows)
 
+> Note: the Python app (v2.2.0) no longer uses the unofficial Google Web
+> Speech endpoint or clipboard paste. It types with SendInput Unicode and
+> uses offline Whisper plus optional Google Cloud Speech over OAuth. The
+> hardcoded key was removed from `src/speech.rs`; it now reads the optional
+> `PD_GOOGLE_API_KEY` environment variable at runtime. This plan is kept for
+> reference and still describes the old clipboard phase.
+
 ## Goal
 
 Rebuild the Python dictation app in Rust for lower resource use and a smaller binary. Keep the same user-facing behavior: Google Web Speech (primary) with offline Whisper fallback, global hotkey, system tray, editable chat box, and paste-to-active-app.

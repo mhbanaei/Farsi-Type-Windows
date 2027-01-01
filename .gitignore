@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 dictation-tool/build/
 dictation-tool/dist_installer/
+dictation-tool/oauth.json
+auth.dat
+dictation-tool/rust/target/

@@ -8,7 +8,15 @@ use std::time::Duration;
 use crate::audio::SAMPLE_RATE;
 
 pub const GOOGLE_ENDPOINT: &str = "https://www.google.com/speech-api/v2/recognize";
-pub const GOOGLE_KEY: &str = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw";
+
+/// Optional speech key, read from the environment at runtime.
+/// No credential is stored in the repository.
+fn google_key() -> Result<String> {
+    match std::env::var("PD_GOOGLE_API_KEY") {
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => Err(anyhow!("PD_GOOGLE_API_KEY is not set")),
+    }
+}
 
 /// Collapse whitespace and normalize Arabic yeh/kaf to Persian forms.
 pub fn clean_text(text: &str) -> String {
@@ -108,11 +116,12 @@ impl GoogleRecognizer {
     }
 
     pub fn recognize_flac(&self, flac: &[u8], language: &str) -> Result<String> {
+        let key = google_key()?;
         let url = format!(
             "{}?client=chromium&lang={}&key={}&pFilter=0",
             GOOGLE_ENDPOINT,
             lang_code(language),
-            GOOGLE_KEY
+            key
         );
         let resp = self
             .client
