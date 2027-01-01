@@ -39,16 +39,6 @@ anyhow = "1.0"
 log = "0.4"
 env_logger = "0.11"
 
-# Global hotkey
-global-hotkey = "0.6"
-
-# System tray
-tray-icon = "0.19"
-
-# GUI (egui)
-eframe = "0.31"
-egui = "0.31"
-
 [profile.release]
 opt-level = "z"
 lto = true

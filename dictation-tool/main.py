@@ -20,6 +20,7 @@ import math
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -28,10 +29,17 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from ctypes import (
-    c_uint, c_int, c_ushort, c_size_t, c_long, c_ulong, c_bool, c_void_p,
-    byref, sizeof, POINTER, wintypes,
+    c_uint, c_int, c_ushort, c_size_t, c_ssize_t, c_long, c_bool,
+    c_void_p, byref, sizeof, POINTER, wintypes,
 )
 from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import updater
+
+
+APP_VERSION = "2.1.0"
 
 
 # ── Config, paths, logging ──────────────────────────────────────────────────
@@ -94,17 +102,13 @@ LOG_PATH = app_data_dir() / "persian_dictation.log"
 CONFIG_PATH = app_data_dir() / "config.json"
 MODELS_DIR = find_models_dir(app_data_dir())
 
-FALLBACK_MODEL = "large-v3-turbo"
-_MODEL_REPOS = {
-    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
-    "large-v3": "Systran/faster-whisper-large-v3",
-    "small": "Systran/faster-whisper-small",
-}
+MODEL_NAME = "large-v3-turbo"
+MODEL_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 
 
-def cached_model_root(key):
-    """Return a models folder that already holds `key`, or None."""
-    repo = _MODEL_REPOS.get(key, key).replace("/", "--")
+def cached_model_root():
+    """Return a models folder that already holds the offline model, or None."""
+    repo = MODEL_REPO.replace("/", "--")
     roots = [MODELS_DIR, app_data_dir() / "models"]
     for d in _data_dir_candidates():
         m = d / "models"
@@ -115,7 +119,7 @@ def cached_model_root(key):
         try:
             if folder.is_dir() and any(folder.glob("snapshots/*/model.bin")):
                 return m
-        except Exception:
+        except OSError:
             continue
     return None
 
@@ -144,26 +148,15 @@ def log(msg):
 
 def setup_cuda_dlls():
     """Add pip-installed NVIDIA DLL folders (cuBLAS/cuDNN) to the DLL search path."""
-    dirs = []
+    roots = []
     try:
         import site
-        for sp in site.getsitepackages():
-            nv = Path(sp) / "nvidia"
-            if nv.is_dir():
-                for sub in ("cublas/bin", "cudnn/bin", "cuda_runtime/bin"):
-                    d = nv / sub
-                    if d.is_dir():
-                        dirs.append(str(d))
+        roots += [Path(sp) / "nvidia" for sp in site.getsitepackages()]
     except Exception:
         pass
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        base = Path(sys._MEIPASS)
-        for sub in ("nvidia/cublas/bin", "nvidia/cudnn/bin", "nvidia/cuda_runtime/bin"):
-            d = base / sub
-            if d.is_dir():
-                dirs.append(str(d))
-    # Frozen EXE: also look for NVIDIA DLLs installed by pip in a local Python.
     if getattr(sys, "frozen", False):
+        if hasattr(sys, "_MEIPASS"):
+            roots.append(Path(sys._MEIPASS) / "nvidia")
         import glob as _glob
         patterns = [
             os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python",
@@ -172,14 +165,14 @@ def setup_cuda_dlls():
                          "Lib", "site-packages", "nvidia"),
             r"C:\Python3*\Lib\site-packages\nvidia",
         ]
-        found = []
         for pat in patterns:
-            found.extend(_glob.glob(pat))
-        for nv in found:
-            for sub in ("cublas/bin", "cudnn/bin", "cuda_runtime/bin"):
-                d = Path(nv) / sub
-                if d.is_dir() and str(d) not in dirs:
-                    dirs.append(str(d))
+            roots += [Path(p) for p in _glob.glob(pat)]
+    dirs = []
+    for nv in roots:
+        for sub in ("cublas/bin", "cudnn/bin", "cuda_runtime/bin"):
+            d = nv / sub
+            if d.is_dir() and str(d) not in dirs:
+                dirs.append(str(d))
     for d in dirs:
         try:
             os.add_dll_directory(d)
@@ -195,6 +188,7 @@ DEFAULT_CONFIG = {
     "mic": "",
     "device": "auto",
     "pos": None,
+    "auto_update": True,
 }
 
 
@@ -288,7 +282,8 @@ def format_hotkey(hotkey_str):
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 shell32 = ctypes.windll.shell32
-WNDPROC = ctypes.WINFUNCTYPE(c_long, wintypes.HWND, c_uint,
+gdi32 = ctypes.windll.gdi32
+WNDPROC = ctypes.WINFUNCTYPE(c_ssize_t, wintypes.HWND, c_uint,
                              wintypes.WPARAM, wintypes.LPARAM)
 
 
@@ -301,6 +296,148 @@ class _WNDCLASSEXW(ctypes.Structure):
                 ("lpszMenuName", wintypes.LPCWSTR),
                 ("lpszClassName", wintypes.LPCWSTR),
                 ("hIconSm", wintypes.HANDLE))
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", c_ushort), ("wScan", c_ushort), ("dwFlags", c_uint),
+                ("time", c_uint), ("dwExtraInfo", c_size_t)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", c_long), ("dy", c_long), ("mouseData", c_uint),
+                ("dwFlags", c_uint), ("time", c_uint),
+                ("dwExtraInfo", c_size_t)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", c_uint), ("wParamL", c_ushort),
+                ("wParamH", c_ushort)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT),
+                ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", c_uint), ("u", _INPUT_UNION)]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = (
+        ("cbSize", c_uint), ("hWnd", c_void_p), ("uID", c_uint),
+        ("uFlags", c_uint), ("uCallbackMessage", c_uint),
+        ("hIcon", c_void_p), ("szTip", ctypes.c_wchar * 128),
+        ("dwState", c_uint), ("dwStateMask", c_uint),
+        ("szInfo", ctypes.c_wchar * 256), ("uVersion", c_uint),
+        ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", c_uint),
+        ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", c_void_p),
+    )
+
+
+def _setup_winapi():
+    """Set ctypes signatures once for all Win32 calls."""
+    def sig(fn, argtypes, restype):
+        fn.argtypes = argtypes
+        fn.restype = restype
+
+    sig(user32.DefWindowProcW,
+        [wintypes.HWND, c_uint, wintypes.WPARAM, wintypes.LPARAM], c_ssize_t)
+    sig(user32.RegisterClassExW, [POINTER(_WNDCLASSEXW)], c_ushort)
+    sig(user32.CreateWindowExW,
+        [c_uint, wintypes.LPCWSTR, wintypes.LPCWSTR, c_uint,
+         c_int, c_int, c_int, c_int, wintypes.HWND, wintypes.HMENU,
+         wintypes.HINSTANCE, wintypes.LPVOID], wintypes.HWND)
+    sig(user32.LoadCursorW, [wintypes.HANDLE, wintypes.LPCWSTR],
+        wintypes.HANDLE)
+    sig(user32.GetDesktopWindow, [], wintypes.HWND)
+    sig(user32.RegisterHotKey, [wintypes.HWND, c_int, c_uint, c_uint], c_bool)
+    sig(user32.UnregisterHotKey, [wintypes.HWND, c_int], c_bool)
+    sig(user32.PeekMessageW,
+        [POINTER(wintypes.MSG), wintypes.HWND, c_uint, c_uint, c_uint], c_bool)
+    sig(user32.TranslateMessage, [POINTER(wintypes.MSG)], c_bool)
+    sig(user32.DispatchMessageW, [POINTER(wintypes.MSG)], c_ssize_t)
+    sig(user32.RegisterWindowMessageW, [wintypes.LPCWSTR], c_uint)
+    sig(user32.LoadImageW,
+        [wintypes.HINSTANCE, wintypes.LPCWSTR, c_uint, c_int, c_int, c_uint],
+        c_void_p)
+    sig(user32.LoadIconW, [wintypes.HINSTANCE, c_void_p], c_void_p)
+    sig(user32.FindWindowW, [wintypes.LPCWSTR, wintypes.LPCWSTR],
+        wintypes.HWND)
+    sig(user32.PostMessageW,
+        [wintypes.HWND, c_uint, wintypes.WPARAM, wintypes.LPARAM], c_bool)
+    sig(user32.MessageBoxW,
+        [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, c_uint], c_int)
+    sig(user32.GetForegroundWindow, [], wintypes.HWND)
+    sig(user32.IsWindow, [wintypes.HWND], c_bool)
+    sig(user32.IsIconic, [wintypes.HWND], c_bool)
+    sig(user32.ShowWindow, [wintypes.HWND, c_int], c_bool)
+    sig(user32.BringWindowToTop, [wintypes.HWND], c_bool)
+    sig(user32.SwitchToThisWindow, [wintypes.HWND, c_bool], None)
+    sig(user32.GetWindowThreadProcessId, [wintypes.HWND, c_void_p], c_uint)
+    sig(user32.keybd_event,
+        [ctypes.c_ubyte, ctypes.c_ubyte, c_uint, c_size_t], None)
+    sig(user32.AttachThreadInput, [c_uint, c_uint, c_bool], c_bool)
+    sig(user32.SetForegroundWindow, [wintypes.HWND], c_bool)
+    sig(user32.OpenClipboard, [wintypes.HWND], c_bool)
+    sig(user32.EmptyClipboard, [], c_bool)
+    sig(user32.SetClipboardData, [c_uint, wintypes.HANDLE], wintypes.HANDLE)
+    sig(user32.CloseClipboard, [], c_bool)
+    sig(user32.CreatePopupMenu, [], c_void_p)
+    sig(user32.AppendMenuW, [c_void_p, c_uint, c_size_t, wintypes.LPCWSTR],
+        c_bool)
+    sig(user32.GetCursorPos, [POINTER(wintypes.POINT)], c_bool)
+    sig(user32.TrackPopupMenu,
+        [c_void_p, c_uint, c_int, c_int, c_int, wintypes.HWND, c_void_p], c_int)
+    sig(user32.DestroyMenu, [c_void_p], c_bool)
+    sig(user32.GetParent, [wintypes.HWND], wintypes.HWND)
+    sig(user32.SetWindowRgn, [wintypes.HWND, c_void_p, c_bool], c_int)
+    sig(user32.SendInput, [c_uint, POINTER(_INPUT), c_int], c_uint)
+    sig(shell32.Shell_NotifyIconW, [c_uint, POINTER(_NOTIFYICONDATAW)], c_bool)
+    sig(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HINSTANCE)
+    sig(kernel32.GetCurrentThreadId, [], c_uint)
+    sig(kernel32.CreateMutexW, [wintypes.LPVOID, c_bool, wintypes.LPCWSTR],
+        wintypes.HANDLE)
+    sig(kernel32.GetLastError, [], c_uint)
+    sig(kernel32.SetLastError, [c_uint], None)
+    sig(kernel32.GlobalAlloc, [c_uint, c_size_t], wintypes.HANDLE)
+    sig(kernel32.GlobalLock, [wintypes.HANDLE], c_void_p)
+    sig(kernel32.GlobalUnlock, [wintypes.HANDLE], c_bool)
+    sig(kernel32.GlobalFree, [wintypes.HANDLE], wintypes.HANDLE)
+    sig(kernel32.CloseHandle, [wintypes.HANDLE], c_bool)
+    sig(gdi32.CreateRoundRectRgn,
+        [c_int, c_int, c_int, c_int, c_int, c_int], c_void_p)
+
+
+_setup_winapi()
+
+
+def _pump_messages(hwnd):
+    """Dispatch pending messages for hwnd; sleep briefly when idle."""
+    msg = wintypes.MSG()
+    if user32.PeekMessageW(byref(msg), hwnd, 0, 0, 1):
+        user32.TranslateMessage(byref(msg))
+        user32.DispatchMessageW(byref(msg))
+    else:
+        time.sleep(0.02)
+
+
+def _create_hidden_window(class_name, title, wnd_proc):
+    """Register a window class and create a hidden top-level window."""
+    wc = _WNDCLASSEXW()
+    wc.cbSize = sizeof(_WNDCLASSEXW)
+    wc.lpfnWndProc = wnd_proc
+    wc.hInstance = kernel32.GetModuleHandleW(None)
+    wc.hCursor = user32.LoadCursorW(None, None)
+    wc.lpszClassName = class_name
+    if not user32.RegisterClassExW(byref(wc)) and kernel32.GetLastError() != 1410:
+        return None, f"could not register window class {class_name}"
+    hwnd = user32.CreateWindowExW(
+        0, class_name, title, 0, 0, 0, 0, 0,
+        user32.GetDesktopWindow(), None, wc.hInstance, None)
+    if not hwnd:
+        return None, f"could not create window {class_name}"
+    return hwnd, ""
 
 
 class _Job:
@@ -331,51 +468,13 @@ class HotkeyManager:
     @classmethod
     def show_existing(cls):
         """Ask the running instance to show its window. True if it exists."""
-        try:
-            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-            user32.FindWindowW.restype = wintypes.HWND
-            hwnd = user32.FindWindowW(cls.CLASS_NAME, None)
-            if hwnd:
-                user32.PostMessageW.argtypes = [wintypes.HWND, c_uint,
-                                                wintypes.WPARAM, wintypes.LPARAM]
-                user32.PostMessageW.restype = c_bool
-                user32.PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0)
-                return True
-        except Exception as e:
-            log(f"show_existing failed: {e}")
-        return False
-
-    def _setup_winapi(self):
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, c_uint,
-                                          wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = c_long
-        user32.RegisterClassExW.argtypes = [POINTER(_WNDCLASSEXW)]
-        user32.RegisterClassExW.restype = c_ushort
-        user32.CreateWindowExW.argtypes = [c_uint, wintypes.LPCWSTR,
-                                           wintypes.LPCWSTR, c_uint,
-                                           c_int, c_int, c_int, c_int,
-                                           wintypes.HWND, wintypes.HMENU,
-                                           wintypes.HINSTANCE, wintypes.LPVOID]
-        user32.CreateWindowExW.restype = wintypes.HWND
-        user32.LoadCursorW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
-        user32.LoadCursorW.restype = wintypes.HANDLE
-        user32.GetDesktopWindow.restype = wintypes.HWND
-        user32.RegisterHotKey.argtypes = [wintypes.HWND, c_int, c_uint, c_uint]
-        user32.RegisterHotKey.restype = c_bool
-        user32.UnregisterHotKey.argtypes = [wintypes.HWND, c_int]
-        user32.UnregisterHotKey.restype = c_bool
-        user32.PeekMessageW.argtypes = [POINTER(wintypes.MSG), wintypes.HWND,
-                                        c_uint, c_uint, c_uint]
-        user32.PeekMessageW.restype = c_bool
-        user32.TranslateMessage.argtypes = [POINTER(wintypes.MSG)]
-        user32.DispatchMessageW.argtypes = [POINTER(wintypes.MSG)]
-        user32.PostQuitMessage.argtypes = [c_int]
-        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        hwnd = user32.FindWindowW(cls.CLASS_NAME, None)
+        if not hwnd:
+            return False
+        user32.PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0)
+        return True
 
     def _run(self):
-        self._setup_winapi()
-
         @WNDPROC
         def wnd_proc(hwnd, msg, w_param, l_param):
             if msg == WM_HOTKEY:
@@ -394,24 +493,11 @@ class HotkeyManager:
             return user32.DefWindowProcW(hwnd, msg, w_param, l_param)
 
         self._wndproc_ref = wnd_proc
-        wc = _WNDCLASSEXW()
-        wc.cbSize = sizeof(_WNDCLASSEXW)
-        wc.lpfnWndProc = wnd_proc
-        wc.hInstance = kernel32.GetModuleHandleW(None)
-        wc.hCursor = user32.LoadCursorW(None, None)
-        wc.lpszClassName = self.CLASS_NAME
-        if not user32.RegisterClassExW(byref(wc)):
-            self.error = "could not register hotkey window class"
-            log(self.error)
-            self._ready.set()
-            return
-
-        self.hwnd = user32.CreateWindowExW(
-            0, self.CLASS_NAME, "PersianDictation", 0, 0, 0, 0, 0,
-            user32.GetDesktopWindow(), wintypes.HMENU(0), wc.hInstance, None)
+        self.hwnd, err = _create_hidden_window(
+            self.CLASS_NAME, "PersianDictation", wnd_proc)
         if not self.hwnd:
-            self.error = f"could not create hotkey window (err {kernel32.GetLastError()})"
-            log(self.error)
+            self.error = err
+            log(err)
             self._ready.set()
             return
         self._ready.set()
@@ -424,12 +510,7 @@ class HotkeyManager:
                     break
                 if job[0] == "set":
                     self._apply_with_result(job[1], job[2])
-            msg = wintypes.MSG()
-            if user32.PeekMessageW(byref(msg), self.hwnd, 0, 0, 1):
-                user32.TranslateMessage(byref(msg))
-                user32.DispatchMessageW(byref(msg))
-            else:
-                time.sleep(0.02)
+            _pump_messages(self.hwnd)
 
     def _apply_with_result(self, hotkey_str, res):
         parsed = parse_hotkey(hotkey_str)
@@ -475,27 +556,7 @@ class HotkeyManager:
 
 # ── System tray (Win32 Shell_NotifyIconW) ───────────────────────────────────
 
-class _NOTIFYICONDATAW(ctypes.Structure):
-    _fields_ = (
-        ("cbSize", c_uint),
-        ("hWnd", c_void_p),
-        ("uID", c_uint),
-        ("uFlags", c_uint),
-        ("uCallbackMessage", c_uint),
-        ("hIcon", c_void_p),
-        ("szTip", ctypes.c_wchar * 128),
-        ("dwState", c_uint),
-        ("dwStateMask", c_uint),
-        ("szInfo", ctypes.c_wchar * 256),
-        ("uVersion", c_uint),
-        ("szInfoTitle", ctypes.c_wchar * 64),
-        ("dwInfoFlags", c_uint),
-        ("guidItem", ctypes.c_byte * 16),
-        ("hBalloonIcon", c_void_p),
-    )
-
-
-NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIM_ADD, NIM_DELETE = 0, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
 
 
@@ -524,38 +585,6 @@ class TrayIcon:
         threading.Thread(target=self._run, daemon=True).start()
         self._ready.wait(5)
 
-    def _setup_winapi(self):
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, c_uint,
-                                          wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = c_long
-        user32.RegisterClassExW.argtypes = [POINTER(_WNDCLASSEXW)]
-        user32.RegisterClassExW.restype = c_ushort
-        user32.CreateWindowExW.argtypes = [c_uint, wintypes.LPCWSTR,
-                                           wintypes.LPCWSTR, c_uint,
-                                           c_int, c_int, c_int, c_int,
-                                           wintypes.HWND, wintypes.HMENU,
-                                           wintypes.HINSTANCE, wintypes.LPVOID]
-        user32.CreateWindowExW.restype = wintypes.HWND
-        user32.LoadCursorW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
-        user32.LoadCursorW.restype = wintypes.HANDLE
-        user32.GetDesktopWindow.restype = wintypes.HWND
-        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
-        user32.RegisterWindowMessageW.restype = c_uint
-        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR,
-                                      c_uint, c_int, c_int, c_uint]
-        user32.LoadImageW.restype = c_void_p
-        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, c_void_p]
-        user32.LoadIconW.restype = c_void_p
-        user32.PeekMessageW.argtypes = [POINTER(wintypes.MSG), wintypes.HWND,
-                                        c_uint, c_uint, c_uint]
-        user32.PeekMessageW.restype = c_bool
-        user32.TranslateMessage.argtypes = [POINTER(wintypes.MSG)]
-        user32.DispatchMessageW.argtypes = [POINTER(wintypes.MSG)]
-        shell32.Shell_NotifyIconW.argtypes = [c_uint, c_void_p]
-        shell32.Shell_NotifyIconW.restype = c_bool
-        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
-
     def _add_icon(self):
         nid = _NOTIFYICONDATAW()
         nid.cbSize = sizeof(_NOTIFYICONDATAW)
@@ -565,28 +594,35 @@ class TrayIcon:
         nid.uCallbackMessage = self.WM_TRAY
         nid.hIcon = self.hicon or 0
         nid.szTip = self.tooltip
-        ok = shell32.Shell_NotifyIconW(NIM_ADD, byref(nid))
-        err = kernel32.GetLastError()
-        self._nid = nid
-        self.available = bool(ok)
-        log(f"tray icon {'added' if ok else 'failed'} (hwnd={self.hwnd} err={err})")
+        ok = False
+        err = 0
+        for attempt in range(3):
+            kernel32.SetLastError(0)
+            ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, byref(nid)))
+            err = kernel32.GetLastError()
+            if ok or err == 5:
+                break
+            time.sleep(0.1 * (attempt + 1))
+        self._nid = nid if ok else None
+        self.available = ok
+        if ok:
+            log(f"tray icon added (hwnd={self.hwnd})")
+            return
+        if err == 5:
+            reason = ("access denied (Windows error 5; check that the app "
+                      "folder is not marked with a Low integrity label)")
+        else:
+            reason = f"Windows error {err}"
+        log(f"tray icon unavailable: {reason}. The app keeps running without "
+            "a tray icon; closing the window exits the app.")
+
+    def _call(self, fn, label):
+        try:
+            fn()
+        except Exception:
+            log(label + ":\n" + traceback.format_exc())
 
     def _menu(self, hwnd):
-        user32.CreatePopupMenu.restype = c_void_p
-        user32.AppendMenuW.argtypes = [c_void_p, c_uint, c_size_t, wintypes.LPCWSTR]
-        user32.AppendMenuW.restype = c_bool
-        user32.GetCursorPos.argtypes = [POINTER(wintypes.POINT)]
-        user32.GetCursorPos.restype = c_bool
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.restype = c_bool
-        user32.TrackPopupMenu.argtypes = [c_void_p, c_uint, c_int, c_int, c_int,
-                                          wintypes.HWND, c_void_p]
-        user32.TrackPopupMenu.restype = c_int
-        user32.DestroyMenu.argtypes = [c_void_p]
-        user32.DestroyMenu.restype = c_bool
-        user32.PostMessageW.argtypes = [wintypes.HWND, c_uint,
-                                        wintypes.WPARAM, wintypes.LPARAM]
-        user32.PostMessageW.restype = c_bool
         menu = user32.CreatePopupMenu()
         if not menu:
             return
@@ -599,19 +635,11 @@ class TrayIcon:
         user32.DestroyMenu(menu)
         user32.PostMessageW(hwnd, 0, 0, 0)
         if cmd == 1:
-            try:
-                self.on_open()
-            except Exception:
-                log("tray open error:\n" + traceback.format_exc())
+            self._call(self.on_open, "tray open error")
         elif cmd == 2:
-            try:
-                self.on_exit()
-            except Exception:
-                log("tray exit error:\n" + traceback.format_exc())
+            self._call(self.on_exit, "tray exit error")
 
     def _run(self):
-        self._setup_winapi()
-
         @WNDPROC
         def wnd_proc(hwnd, msg, w_param, l_param):
             if self._wm_taskbar and msg == self._wm_taskbar:
@@ -620,56 +648,29 @@ class TrayIcon:
             if msg == self.WM_TRAY:
                 event = int(l_param) & 0xFFFF
                 if event in (self.WM_LBUTTONUP, self.WM_LBUTTONDBLCLK):
-                    try:
-                        self.on_open()
-                    except Exception:
-                        log("tray open error:\n" + traceback.format_exc())
+                    self._call(self.on_open, "tray open error")
                 elif event == self.WM_RBUTTONUP:
                     self._menu(hwnd)
                 return 0
             return user32.DefWindowProcW(hwnd, msg, w_param, l_param)
 
         self._wndproc_ref = wnd_proc
-        wc = _WNDCLASSEXW()
-        wc.cbSize = sizeof(_WNDCLASSEXW)
-        wc.lpfnWndProc = wnd_proc
-        wc.hInstance = kernel32.GetModuleHandleW(None)
-        wc.hCursor = user32.LoadCursorW(None, None)
-        wc.lpszClassName = self.CLASS_NAME
-        if not user32.RegisterClassExW(byref(wc)):
-            log("could not register tray window class")
-            self._ready.set()
-            return
-        self.hwnd = user32.CreateWindowExW(
-            0, self.CLASS_NAME, "PersianDictationTray", 0, 0, 0, 0, 0,
-            user32.GetDesktopWindow(), wintypes.HMENU(0), wc.hInstance, None)
+        self.hwnd, err = _create_hidden_window(
+            self.CLASS_NAME, "PersianDictationTray", wnd_proc)
         if not self.hwnd:
-            log("could not create tray window")
+            log(err)
             self._ready.set()
             return
         self._wm_taskbar = user32.RegisterWindowMessageW("TaskbarCreated")
         hicon = 0
-        try:
-            if self.ico_path and os.path.exists(self.ico_path):
-                hicon = user32.LoadImageW(None, self.ico_path, 1, 32, 32, 0x0010)
-        except Exception:
-            hicon = 0
-        if not hicon:
-            try:
-                hicon = user32.LoadIconW(None, c_void_p(32512))
-            except Exception:
-                hicon = 0
-        self.hicon = hicon
+        if self.ico_path and os.path.exists(self.ico_path):
+            hicon = user32.LoadImageW(None, self.ico_path, 1, 32, 32, 0x0010)
+        self.hicon = hicon or user32.LoadIconW(None, c_void_p(32512))
         self._add_icon()
         self._ready.set()
 
         while not self._stop.is_set():
-            msg = wintypes.MSG()
-            if user32.PeekMessageW(byref(msg), self.hwnd, 0, 0, 1):
-                user32.TranslateMessage(byref(msg))
-                user32.DispatchMessageW(byref(msg))
-            else:
-                time.sleep(0.02)
+            _pump_messages(self.hwnd)
 
     def remove(self):
         try:
@@ -765,7 +766,6 @@ class DictationEngine:
         self.cfg = config
         self.notify = notify
         self.model = None
-        self.model_key = None
         self.device = None
         self.loading = False
         self.error = None
@@ -786,17 +786,12 @@ class DictationEngine:
             import numpy as np
             setup_cuda_dlls()
             from faster_whisper import WhisperModel
-            models_root = cached_model_root(key) or writable_models_dir()
+            models_root = cached_model_root() or writable_models_dir()
             models_root.mkdir(parents=True, exist_ok=True)
             log(f"models dir: {models_root}")
             prefer = str(self.cfg.get("device", "auto") or "auto").lower()
-            attempts = []
-            if prefer in ("auto", "cuda"):
-                attempts.append("cuda")
-            if prefer in ("auto", "cpu"):
-                attempts.append("cpu")
-            if not attempts:
-                attempts = ["cpu"]
+            attempts = {"cuda": ["cuda"], "cpu": ["cpu"]}.get(
+                prefer, ["cuda", "cpu"])
             last_err = None
             for dev in attempts:
                 if gen != self._model_gen or self._stop.is_set():
@@ -819,7 +814,6 @@ class DictationEngine:
                         return False
                     self.model = m
                     self.device = dev
-                    self.model_key = key
                     self.loading = False
                     self.error = None
                     log(f"offline model ready on {dev}")
@@ -843,37 +837,8 @@ class DictationEngine:
             self.notify("error", str(e))
             return False
 
-    def _load_model_cpu_fallback(self, key, gen):
-        """Load the same model on CPU after a CUDA runtime failure."""
-        model = None
-        try:
-            from faster_whisper import WhisperModel
-            models_root = cached_model_root(key) or writable_models_dir()
-            models_root.mkdir(parents=True, exist_ok=True)
-            log(f"reloading model '{key}' on cpu (int8)")
-            m = WhisperModel(key, device="cpu", compute_type="int8",
-                             download_root=str(models_root))
-            if gen != self._model_gen or self._stop.is_set():
-                return False
-            model = m
-            self.model = m
-            self.device = "cpu"
-            self.model_key = key
-            self.loading = False
-            self.error = None
-            log("offline model ready on cpu")
-            self.notify("ready", "cpu")
-            return True
-        except Exception as e:
-            self.loading = False
-            self.error = str(e)
-            log(f"cpu fallback failed: {e}")
-            self.notify("error", str(e))
-            return False
-
     def _ensure_whisper_model(self):
-        key = FALLBACK_MODEL
-        if self.model is not None and self.model_key == key:
+        if self.model is not None:
             return self.model
         self._model_gen += 1
         gen = self._model_gen
@@ -881,7 +846,7 @@ class DictationEngine:
         self.error = None
         if not self.listening:
             self.notify("state", "loading")
-        ok = self._load_model_sync(key, gen)
+        ok = self._load_model_sync(MODEL_NAME, gen)
         if not ok or self.model is None:
             raise RuntimeError(self.error or "could not load offline model")
         return self.model
@@ -1066,14 +1031,14 @@ class DictationEngine:
         except Exception as e:
             if self.device == "cuda" and any(
                     k in str(e).lower() for k in ("cublas", "cudnn", "cuda")):
-                # CUDA runtime vanished mid-run: reload once on CPU.
+                # CUDA runtime vanished mid-run: reload the same model on CPU.
                 log("CUDA runtime unavailable; reloading model on CPU")
+                self.model = None
                 self._model_gen += 1
-                gen = self._model_gen
                 old = self.cfg.get("device", "auto")
                 self.cfg["device"] = "cpu"
                 try:
-                    if self._load_model_cpu_fallback(self.model_key, gen):
+                    if self._load_model_sync(MODEL_NAME, self._model_gen):
                         return self._transcribe(audio)
                 finally:
                     self.cfg["device"] = old
@@ -1243,9 +1208,7 @@ class App:
         self._ui_q = queue.Queue()
         self._state = "loading"
         self._listening = False
-        self._devices = []
         self._closing = False
-        self._device = ""
         self._level = 0.0
         self._drag_offset = None
         self._status_item = None
@@ -1255,7 +1218,6 @@ class App:
         self._mic_ring = None
         self._mic_hover = False
         self._images = {}
-        self._img_refs = []
         self._target_hwnd = None
         self._root_hwnd = 0
         # widgets
@@ -1272,12 +1234,15 @@ class App:
         self.hotkey_entry = None
         self.hotkey_hint = None
         self.settings_info = None
+        self.update_btn = None
+        self.update_status = None
+        self.auto_update_var = None
+        self._update_busy = False
+        self._update_status_text = ""
         self._mic_name_to_id = {}
 
     # ── single instance ─────────────────────────────────────────────────────
     def acquire_single_instance(self):
-        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, c_bool, wintypes.LPCWSTR]
-        kernel32.CreateMutexW.restype = wintypes.HANDLE
         self.mutex_handle = kernel32.CreateMutexW(
             None, False, "PersianDictation_SingleInstance_Mutex")
         return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
@@ -1311,7 +1276,6 @@ class App:
                 return
             self._set_state(state)
         elif kind == "ready":
-            self._device = str(payload)
             if not self._listening:
                 self._set_state("ready")
             self._update_settings_info()
@@ -1440,11 +1404,17 @@ class App:
         text = clean_text(text)
         if not text or self.chat is None:
             return
-        cur = self._chat_text()
-        prefix = " " if cur and not cur.endswith((" ", "\n")) else ""
-        self.chat.insert("end", prefix + text)
+        try:
+            idx = self.chat.index("insert")
+            before = "" if idx == "1.0" else self.chat.get("insert -1c", "insert")
+            after = self.chat.get("insert", "insert +1c")
+        except Exception:
+            before = after = ""
+        prefix = " " if before and not before.isspace() else ""
+        suffix = " " if after and not after.isspace() else ""
+        self.chat.insert("insert", prefix + text + suffix)
         self.chat.tag_add("rtl", "1.0", "end")
-        self.chat.see("end")
+        self.chat.see("insert")
         try:
             self.chat.edit_separator()
         except Exception:
@@ -1462,13 +1432,22 @@ class App:
         self._update_placeholder()
 
     # ── actions ─────────────────────────────────────────────────────────────
+    def _is_own_window(self, hwnd):
+        """True if hwnd belongs to this app (main window or dialogs)."""
+        try:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, byref(pid))
+            return int(pid.value) == os.getpid()
+        except Exception:
+            return False
+
     def _on_hotkey_pressed(self):
         """Capture the target window on the hotkey thread, then toggle."""
         try:
             fg = user32.GetForegroundWindow()
         except Exception:
             fg = None
-        target = fg if (fg and fg != self._root_hwnd) else None
+        target = fg if (fg and not self._is_own_window(fg)) else None
         def _do():
             self._target_hwnd = target
             self.toggle_listening(target_hwnd=target, capture=False)
@@ -1488,171 +1467,110 @@ class App:
         if capture and target_hwnd is None:
             try:
                 fg = user32.GetForegroundWindow()
-                root_hwnd = self._root_hwnd or (int(self.root.winfo_id()) if self.root is not None else 0)
-                target_hwnd = fg if fg and fg != root_hwnd else None
+                target_hwnd = fg if (fg and not self._is_own_window(fg)) else None
             except Exception:
                 target_hwnd = None
         self._target_hwnd = target_hwnd
         self._listening = True
-        self._show_window(focus=False)
         if self._target_hwnd:
+            # Keep the user's field focused: never show or raise our window.
             try:
                 self._focus_window(self._target_hwnd)
             except Exception:
                 pass
+        else:
+            self._show_window(focus=False)
         if self.engine is not None:
             self.engine.set_listening(True)
         self._refresh_mic_visual()
         self._update_placeholder()
 
     def _focus_window(self, hwnd):
-        if not hwnd:
+        if not hwnd or not user32.IsWindow(hwnd):
             return False
         try:
-            user32.IsWindow.argtypes = [wintypes.HWND]
-            user32.IsWindow.restype = c_bool
-            if not user32.IsWindow(hwnd):
-                return False
-        except Exception:
-            pass
-        try:
-            user32.ShowWindow.argtypes = [wintypes.HWND, c_int]
-            user32.ShowWindow.restype = c_bool
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        except Exception:
-            pass
-        try:
-            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, c_void_p]
-            user32.GetWindowThreadProcessId.restype = c_uint
-            kernel32.GetCurrentThreadId.restype = c_uint
-            user32.keybd_event(0, 0, 0, 0)
-            time.sleep(0.02)
-            fg = user32.GetForegroundWindow()
-            fg_thread = user32.GetWindowThreadProcessId(fg, None)
+            if user32.GetForegroundWindow() == hwnd:
+                return True
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized
             cur_thread = kernel32.GetCurrentThreadId()
-            attached = False
-            if fg_thread and fg_thread != cur_thread:
-                user32.AttachThreadInput.argtypes = [c_uint, c_uint, c_bool]
-                user32.AttachThreadInput.restype = c_bool
-                attached = bool(user32.AttachThreadInput(fg_thread, cur_thread, True))
-            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-            user32.SetForegroundWindow.restype = c_bool
-            user32.SetForegroundWindow(hwnd)
-            if attached:
-                user32.AttachThreadInput(fg_thread, cur_thread, False)
-            return True
+            fg = user32.GetForegroundWindow()
+            threads = []
+            for w in (fg, hwnd):
+                t = user32.GetWindowThreadProcessId(w, None)
+                if t and t != cur_thread and t not in threads:
+                    threads.append(t)
+            attached = []
+            for t in threads:
+                if user32.AttachThreadInput(t, cur_thread, True):
+                    attached.append(t)
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                for t in attached:
+                    user32.AttachThreadInput(t, cur_thread, False)
+            if user32.GetForegroundWindow() != hwnd:
+                user32.SwitchToThisWindow(hwnd, True)
+            return user32.GetForegroundWindow() == hwnd
         except Exception as e:
             log(f"focus window failed: {e}")
             return False
 
     def _set_clipboard_text(self, text):
-        CF_UNICODETEXT = 13
-        GMEM_MOVEABLE = 0x0002
-        GMEM_ZEROINIT = 0x0040
-        user32.OpenClipboard.argtypes = [wintypes.HWND]
-        user32.OpenClipboard.restype = c_bool
-        user32.EmptyClipboard.restype = c_bool
-        user32.SetClipboardData.argtypes = [c_uint, wintypes.HANDLE]
-        user32.SetClipboardData.restype = wintypes.HANDLE
-        user32.CloseClipboard.restype = c_bool
-        kernel32.GlobalAlloc.argtypes = [c_uint, c_size_t]
-        kernel32.GlobalAlloc.restype = wintypes.HANDLE
-        kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
-        kernel32.GlobalLock.restype = c_void_p
-        kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
-        kernel32.GlobalUnlock.restype = c_bool
-        try:
-            kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
-            kernel32.GlobalFree.restype = wintypes.HANDLE
-        except Exception:
-            pass
-        h = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT,
-                                 (len(text) + 1) * 2)
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        h = kernel32.GlobalAlloc(0x0002 | 0x0040, len(data))
         if not h:
             return False
         ptr = kernel32.GlobalLock(h)
-        if ptr:
-            ctypes.memmove(ptr, text.encode("utf-16-le"), len(text) * 2)
-            kernel32.GlobalUnlock(h)
-        opened = False
+        if not ptr:
+            kernel32.GlobalFree(h)
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        kernel32.GlobalUnlock(h)
         for _ in range(5):
             if user32.OpenClipboard(None):
-                opened = True
                 break
             time.sleep(0.02)
-        if not opened:
-            try:
-                kernel32.GlobalFree(h)
-            except Exception:
-                pass
+        else:
+            kernel32.GlobalFree(h)
             return False
         user32.EmptyClipboard()
-        res = user32.SetClipboardData(CF_UNICODETEXT, h)
+        ok = bool(user32.SetClipboardData(13, h))  # CF_UNICODETEXT
         user32.CloseClipboard()
-        if not res:
-            try:
-                kernel32.GlobalFree(h)
-            except Exception:
-                pass
+        if not ok:
+            kernel32.GlobalFree(h)
             return False
         return True
 
     def _send_paste_keys(self):
-        INPUT_KEYBOARD = 1
-        KEYEVENTF_KEYUP = 0x0002
-        VK_CONTROL, VK_V = 0x11, 0x56
-
-        class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [("wVk", c_ushort), ("wScan", c_ushort),
-                        ("dwFlags", c_uint), ("time", c_uint),
-                        ("dwExtraInfo", c_size_t)]
-
-        class MOUSEINPUT(ctypes.Structure):
-            _fields_ = [("dx", c_long), ("dy", c_long),
-                        ("mouseData", c_uint), ("dwFlags", c_uint),
-                        ("time", c_uint), ("dwExtraInfo", c_size_t)]
-
-        class HARDWAREINPUT(ctypes.Structure):
-            _fields_ = [("uMsg", c_uint), ("wParamL", c_ushort),
-                        ("wParamH", c_ushort)]
-
-        class _INPUT_U(ctypes.Union):
-            _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT),
-                        ("hi", HARDWAREINPUT)]
-
-        class INPUT(ctypes.Structure):
-            _fields_ = [("type", c_uint), ("u", _INPUT_U)]
-
-        arr = (INPUT * 4)()
-        arr[0].type = INPUT_KEYBOARD
-        arr[0].u.ki.wVk = VK_CONTROL
-        arr[1].type = INPUT_KEYBOARD
-        arr[1].u.ki.wVk = VK_V
-        arr[2].type = INPUT_KEYBOARD
-        arr[2].u.ki.wVk = VK_V
-        arr[2].u.ki.dwFlags = KEYEVENTF_KEYUP
-        arr[3].type = INPUT_KEYBOARD
-        arr[3].u.ki.wVk = VK_CONTROL
-        arr[3].u.ki.dwFlags = KEYEVENTF_KEYUP
-        user32.SendInput.argtypes = [c_uint, ctypes.POINTER(INPUT), c_int]
-        user32.SendInput.restype = c_uint
-        user32.SendInput(4, arr, ctypes.sizeof(INPUT))
+        presses = ((0x11, 0), (0x56, 0), (0x56, 0x0002), (0x11, 0x0002))
+        events = (_INPUT * len(presses))()
+        for event, (vk, flags) in zip(events, presses):
+            event.type = 1  # INPUT_KEYBOARD
+            event.u.ki.wVk = vk
+            event.u.ki.dwFlags = flags
+        user32.SendInput(len(events), events, sizeof(_INPUT))
 
     def _paste_to_target(self, text):
-        hwnd = getattr(self, "_target_hwnd", None)
+        hwnd = self._target_hwnd
         if not hwnd or not text:
             return
+        if not self._focus_window(hwnd):
+            log("paste skipped: target window is not available")
+            self._target_hwnd = None
+            self._flash_status("Target window not found", RED, 3000)
+            return
         try:
-            user32.IsWindow.argtypes = [wintypes.HWND]
-            user32.IsWindow.restype = c_bool
-            if not user32.IsWindow(hwnd):
+            time.sleep(0.08)
+            if user32.GetForegroundWindow() != hwnd:
+                self._focus_window(hwnd)
+                time.sleep(0.05)
+            if user32.GetForegroundWindow() != hwnd:
+                log("paste skipped: could not focus target window")
                 self._target_hwnd = None
+                self._flash_status("Could not focus target window", RED, 3000)
                 return
-        except Exception:
-            pass
-        try:
-            self._focus_window(hwnd)
-            time.sleep(0.1)
             if self._set_clipboard_text(text):
                 self._send_paste_keys()
                 self._flash_status("Pasted", GREEN, 1500)
@@ -1678,6 +1596,7 @@ class App:
                 return
             except Exception:
                 pass
+        log("closing window (tray unavailable)")
         self._exit_app()
 
     def _apply_hotkey(self, hotkey_str):
@@ -1706,7 +1625,6 @@ class App:
         if self.record_win is not None and self.record_win.winfo_exists():
             self.record_win.lift()
             return
-        import tkinter as tk
         top = self._blank_window(340, 190)
         self.record_win = top
         bg = BG
@@ -1800,7 +1718,6 @@ class App:
 
     # ── windows (borderless dark, rounded) ──────────────────────────────────
     def _blank_window(self, w, h):
-        import tkinter as tk
         top = tk.Toplevel(self.root)
         top.withdraw()
         top.overrideredirect(True)
@@ -1813,11 +1730,7 @@ class App:
         try:
             win.update_idletasks()
             hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
-            gdi32 = ctypes.windll.gdi32
-            gdi32.CreateRoundRectRgn.restype = c_void_p
-            gdi32.CreateRoundRectRgn.argtypes = [c_int, c_int, c_int, c_int, c_int, c_int]
             rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius)
-            user32.SetWindowRgn.argtypes = [wintypes.HWND, c_void_p, c_bool]
             user32.SetWindowRgn(hwnd, rgn, True)
         except Exception as e:
             log(f"round region failed: {e}")
@@ -1836,7 +1749,6 @@ class App:
 
     def _make_dark_dialog(self, w, h, title):
         """Create a borderless dark dialog with a header: title + X + drag."""
-        import tkinter as tk
         top = self._blank_window(w, h)
         header = tk.Canvas(top, width=w, height=40, bg=BG, highlightthickness=0)
         header.pack(fill="x")
@@ -1867,6 +1779,9 @@ class App:
             self.hotkey_entry = None
             self.hotkey_hint = None
             self.settings_info = None
+            self.update_btn = None
+            self.update_status = None
+            self.auto_update_var = None
         elif top is self.help_win:
             self.help_win = None
         elif top is self.record_win:
@@ -1889,7 +1804,6 @@ class App:
         widget.bind("<ButtonRelease-1>", end)
 
     def _dark_combobox_style(self, top):
-        from tkinter import ttk
         top.option_add("*TCombobox*Listbox.background", "#333333")
         top.option_add("*TCombobox*Listbox.foreground", "#f0f0f0")
         top.option_add("*TCombobox*Listbox.selectBackground", "#4a90c2")
@@ -1911,17 +1825,164 @@ class App:
             selectforeground=[("readonly", TEXT)],
             arrowcolor=[("readonly", TEXT)])
 
+    # ── updates (GitHub Releases) ───────────────────────────────────────────
+    def _set_update_status(self, text, color=None):
+        self._update_status_text = text
+        if self.update_status is None:
+            return
+        try:
+            if not self.update_status.winfo_exists():
+                return
+            self.update_status.config(text=text, fg=color or MUTED)
+        except Exception:
+            pass
+
+    def _set_update_button(self, enabled):
+        if self.update_btn is None:
+            return
+        try:
+            if self.update_btn.winfo_exists():
+                self.update_btn.config(state="normal" if enabled else "disabled")
+        except Exception:
+            pass
+
+    def _on_auto_update_toggle(self):
+        on = bool(self.auto_update_var.get()) if self.auto_update_var is not None else True
+        self.cfg["auto_update"] = on
+        save_config(self.cfg)
+
+    def _check_updates(self, manual=True):
+        if self._closing:
+            return
+        if self._update_busy:
+            if manual:
+                self._set_update_status("Update check already running...", AMBER)
+            return
+        self._update_busy = True
+        if manual:
+            self._set_update_button(False)
+            self._set_update_status("Checking GitHub releases...", ACCENT)
+        threading.Thread(target=self._update_check_worker,
+                         args=(manual,), daemon=True).start()
+
+    def _update_check_worker(self, manual):
+        try:
+            rel = updater.fetch_latest_release()
+        except Exception as e:
+            log(f"update check failed: {e}")
+            msg = str(e)
+            self._post(lambda: self._update_check_finished(None, msg, manual))
+            return
+        self._post(lambda: self._update_check_finished(rel, None, manual))
+
+    def _update_parent(self):
+        try:
+            if self.root is not None and self.root.winfo_exists():
+                return self.root
+        except Exception:
+            pass
+        return None
+
+    def _update_check_finished(self, rel, error, manual):
+        self._update_busy = False
+        self._set_update_button(True)
+        if error is not None:
+            if manual:
+                self._set_update_status("Update check failed: " + error[:60], AMBER)
+                messagebox.showwarning(
+                    "Check for updates",
+                    "Could not check for updates.\n\n" + error,
+                    parent=self._update_parent())
+            return
+        version = rel["version"]
+        if not updater.is_newer(version, APP_VERSION):
+            self._set_update_status(
+                f"You have the latest version (v{APP_VERSION})", GREEN)
+            if manual:
+                messagebox.showinfo(
+                    "Check for updates",
+                    f"You have the latest version (v{APP_VERSION}).",
+                    parent=self._update_parent())
+            return
+        if not rel.get("installer_url"):
+            msg = (f"Version {version} is available, but the release has no "
+                   "Windows installer (.exe).")
+            self._set_update_status(msg, AMBER)
+            if manual:
+                messagebox.showwarning("Check for updates", msg,
+                                       parent=self._update_parent())
+            return
+        self._set_update_status(f"Update available: v{version}", GREEN)
+        answer = messagebox.askyesno(
+            "Update available",
+            f"Persian Dictation v{version} is available.\n"
+            f"You have v{APP_VERSION}.\n\n"
+            "Download and install the update now?",
+            parent=self._update_parent())
+        if answer:
+            self._start_update_download(rel)
+
+    def _start_update_download(self, rel):
+        self._update_busy = True
+        self._set_update_button(False)
+        self._set_update_status(f"Downloading v{rel['version']}...", ACCENT)
+        threading.Thread(target=self._update_download_worker,
+                         args=(rel,), daemon=True).start()
+
+    def _update_download_worker(self, rel):
+        try:
+            dest = Path(tempfile.gettempdir()) / updater.safe_installer_name(
+                rel["version"])
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except OSError:
+                pass
+            updater.download_file(rel["installer_url"], dest)
+        except Exception as e:
+            log(f"update download failed: {e}")
+            msg = str(e)
+            self._post(lambda: self._update_download_failed(msg))
+            return
+        self._post(lambda: self._install_update(dest))
+
+    def _update_download_failed(self, msg):
+        self._update_busy = False
+        self._set_update_button(True)
+        self._set_update_status("Update failed: " + msg[:60], RED)
+        messagebox.showerror("Update failed",
+                             "Could not download the update.\n\n" + msg,
+                             parent=self._update_parent())
+
+    def _install_update(self, path):
+        log(f"installing update: {path}")
+        self._set_update_status("Installing update...", ACCENT)
+        try:
+            updater.run_installer(path)
+        except Exception as e:
+            log(f"could not start installer: {e}")
+            self._update_busy = False
+            self._set_update_button(True)
+            self._set_update_status("Could not start the installer", RED)
+            messagebox.showerror(
+                "Update failed",
+                "Could not start the installer.\n\n" + str(e),
+                parent=self._update_parent())
+            return
+        self._exit_app()
+
     def _open_settings(self):
-        import tkinter as tk
-        from tkinter import ttk
         if self.settings_win is not None and self.settings_win.winfo_exists():
             self.settings_win.lift()
             self.settings_win.focus_force()
             return
-        sw, sh = 384, 312
+        sw, sh = 384, 392
         top, header, body = self._make_dark_dialog(sw, sh, "Settings")
         self.settings_win = top
         self._dark_combobox_style(top)
+        self.update_btn = None
+        self.update_status = None
+        self.auto_update_var = None
         body.columnconfigure(1, weight=1)
 
         def label(row, text, pady=(12, 0)):
@@ -1949,10 +2010,10 @@ class App:
 
         # microphone
         label(2, "Microphone")
-        self._devices = list_input_devices()
+        devices = list_input_devices()
         self._mic_name_to_id = {}
         mic_names = ["System default"]
-        for idx, name in self._devices:
+        for idx, name in devices:
             lbl = f"{name} ({idx})"
             self._mic_name_to_id[lbl] = idx
             mic_names.append(lbl)
@@ -1981,8 +2042,34 @@ class App:
                                       justify="left", wraplength=336)
         self.settings_info.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        upd = tk.Frame(body, bg=BG)
+        upd.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self.auto_update_var = tk.BooleanVar(
+            value=bool(self.cfg.get("auto_update", True)))
+        tk.Checkbutton(
+            upd, text="Install updates automatically",
+            variable=self.auto_update_var, command=self._on_auto_update_toggle,
+            bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=CHAT_BG, highlightthickness=0, bd=0,
+            font=("Segoe UI", 9), anchor="w", cursor="hand2"
+        ).pack(side="left")
+        self.update_btn = tk.Button(
+            upd, text="Check for updates",
+            command=lambda: self._check_updates(manual=True),
+            bg=BTN_BG, fg=TEXT, activebackground=BTN_HOVER,
+            activeforeground=TEXT, disabledforeground=MUTED,
+            relief="flat", bd=0, padx=10, pady=5, cursor="hand2",
+            font=("Segoe UI", 9))
+        self.update_btn.pack(side="right")
+        self.update_status = tk.Label(
+            body, text=self._update_status_text or f"Installed version: v{APP_VERSION}",
+            bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+            justify="left", wraplength=336)
+        self.update_status.grid(row=6, column=0, columnspan=2, sticky="w",
+                                pady=(6, 0))
+
         btns = tk.Frame(body, bg=BG)
-        btns.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         tk.Button(btns, text="Clear text", command=self._clear_transcript,
                   bg=BTN_BG, fg=TEXT, activebackground=BTN_HOVER,
                   activeforeground=TEXT, relief="flat", bd=0, padx=12, pady=6,
@@ -1994,7 +2081,6 @@ class App:
         self._update_settings_info()
 
     def _open_help(self):
-        import tkinter as tk
         if self.help_win is not None and self.help_win.winfo_exists():
             self.help_win.lift()
             self.help_win.focus_force()
@@ -2004,9 +2090,9 @@ class App:
         self.help_win = top
         lines = [
             "1. Click the blue mic (or press the shortcut) and speak.",
-            "2. When you pause, the full text is added to the box.",
+            "2. When you pause, the text is added to the box.",
             "3. Click the box to edit the text normally.",
-            "4. Gear: change the shortcut or the microphone.",
+            "4. Gear: shortcut, microphone, updates.",
             "5. X hides the window to the system tray; the tray icon",
             "    opens it again or exits the app.",
         ]
@@ -2026,7 +2112,6 @@ class App:
 
     # ── main window ─────────────────────────────────────────────────────────
     def _build_ui(self):
-        import tkinter as tk
         from PIL import ImageTk
 
         self.root = tk.Tk()
@@ -2061,7 +2146,6 @@ class App:
             "mic_active": ImageTk.PhotoImage(mic_button(72, True, False)),
             "chat_bg": ImageTk.PhotoImage(rounded_card(CHAT_W, CHAT_H, 14)),
         }
-        self._img_refs = list(self._images.values())
 
         # top strip: status, drag handle, close X
         self.top_canvas = tk.Canvas(self.root, width=WIN_W, height=TOP_H,
@@ -2184,7 +2268,9 @@ class App:
             lambda: self._post(self._show_window),
             lambda: self._post(self._exit_app))
         if not self.tray.available:
-            log("tray icon not available")
+            log("tray icon unavailable; the window stays open and the X button "
+                "exits the app")
+            self._flash_status("Tray unavailable — X closes the app", AMBER, 7000)
 
     # ── startup / exit ──────────────────────────────────────────────────────
     def _startup(self):
@@ -2208,6 +2294,9 @@ class App:
         self.engine = DictationEngine(self.cfg, self._notify)
         self._set_state("ready")
         self._pump()
+        if self.cfg.get("auto_update", True):
+            self.root.after(
+                4000, lambda: None if self._closing else self._check_updates(manual=False))
 
     def _exit_app(self):
         if self._closing:

@@ -1,12 +1,12 @@
 [project]
 name = "persian-dictation"
-version = "2.0.0"
-description = "Offline Persian voice typing for Windows using faster-whisper"
+version = "2.1.0"
+description = "Persian voice typing for Windows with offline Whisper fallback"
 requires-python = ">=3.11"
 dependencies = [
     "faster-whisper>=1.2",
     "sounddevice>=0.5",
     "numpy>=2.0",
     "Pillow>=10.0",
-    "pystray>=0.19",
+    "soundfile>=0.12",
 ]

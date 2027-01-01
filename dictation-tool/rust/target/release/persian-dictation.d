@@ -1,0 +1,1 @@
+C:\Users\Hossein\Desktop\Git\Farsi\ Type\ Windows\dictation-tool\rust\target\release\persian-dictation.exe: C:\Users\Hossein\Desktop\Git\Farsi\ Type\ Windows\dictation-tool\rust\src\audio.rs C:\Users\Hossein\Desktop\Git\Farsi\ Type\ Windows\dictation-tool\rust\src\main.rs C:\Users\Hossein\Desktop\Git\Farsi\ Type\ Windows\dictation-tool\rust\src\speech.rs

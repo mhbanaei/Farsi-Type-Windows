@@ -68,6 +68,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name=_NAME,
+    icon="assets/persian_dictation.ico",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -1,0 +1,5 @@
+_tmp/
+__pycache__/
+*.pyc
+dictation-tool/build/
+dictation-tool/dist_installer/

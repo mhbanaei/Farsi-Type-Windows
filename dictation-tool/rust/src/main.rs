@@ -1,14 +1,17 @@
-//! Persian Dictation - Rust rewrite (minimal skeleton)
+//! Persian Dictation - Rust rewrite
 //!
-//! Phase 1: Config, logging, single instance, message pump.
-//! Phase 2+: Audio, speech, hotkey, tray, GUI, paste.
+//! Phase 1: Config, logging, single instance.
+//! Phase 2: Audio capture, VAD, FLAC, Google speech recognition.
+
+mod audio;
+mod speech;
 
 use anyhow::Result;
-use log::info;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, MUTEX_ALL_ACCESS};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -95,13 +98,13 @@ fn acquire_single_instance() -> bool {
             .collect();
         match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
             Ok(handle) => {
-                let err = windows::Win32::Foundation::GetLastError();
-                if err == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+                let err = GetLastError();
+                if err == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
                     return false;
                 }
-                // Keep handle alive for process lifetime (leak intentionally)
-                std::mem::forget(handle);
+                // The HANDLE wrapper has no Drop; the mutex stays open for
+                // the process lifetime without closing.
                 true
             }
             Err(_) => false,
@@ -123,6 +126,7 @@ fn load_config() -> Config {
     Config::default()
 }
 
+#[allow(dead_code)]
 fn save_config(cfg: &Config) {
     let path = app_data_dir().join("config.json");
     let _ = std::fs::create_dir_all(app_data_dir());
@@ -140,24 +144,75 @@ fn save_config(cfg: &Config) {
 
 fn main() -> Result<()> {
     env_logger::init();
-    log_msg("starting Persian Dictation (Rust)");
+    log_msg("starting Persian Dictation (Rust) - phase 2");
 
     if !acquire_single_instance() {
         log_msg("another instance is already running");
-        // TODO: PostMessage WM_SHOW_EXISTING to running instance
+        // TODO (phase 3): PostMessage WM_SHOW_EXISTING to running instance
         return Ok(());
     }
 
     let cfg = load_config();
     log_msg(&format!("loaded config: hotkey={}", cfg.hotkey));
 
-    // TODO: Initialize hotkey, tray, audio, GUI
-    log_msg("skeleton ready - TODO: implement remaining phases");
+    // Dev options: --once exits after the first text, --seconds N exits after N s.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let once = args.iter().any(|a| a == "--once");
+    let seconds = args
+        .iter()
+        .position(|a| a == "--seconds")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok());
 
-    // Minimal message pump (placeholder)
-    // In full version: create hidden window, register hotkey, run message loop
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    log_msg("shutting down (skeleton)");
+    let recognizer = speech::GoogleRecognizer::new()?;
+    let (phrase_tx, phrase_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let _stream = match audio::start_capture(phrase_tx) {
+        Ok(stream) => stream,
+        Err(e) => {
+            log_msg(&format!("capture failed: {e}"));
+            return Ok(());
+        }
+    };
+    let language = speech::lang_code(&cfg.language);
+    log_msg(&format!(
+        "listening on default microphone (language={language}) - speak now"
+    ));
+    let deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
 
+    loop {
+        let phrase = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match phrase_rx.recv_timeout(remaining) {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            }
+            None => match phrase_rx.recv() {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+        let t0 = Instant::now();
+        match recognizer.recognize(&phrase, &cfg.language) {
+            Ok(text) => {
+                log_msg(&format!(
+                    "google in {:.2}s ({} samples): {:?}",
+                    t0.elapsed().as_secs_f32(),
+                    phrase.len(),
+                    text
+                ));
+                if once && !text.is_empty() {
+                    break;
+                }
+            }
+            Err(e) => log_msg(&format!("google error: {e}")),
+        }
+    }
+
+    log_msg("shutting down (phase 2)");
     Ok(())
 }
